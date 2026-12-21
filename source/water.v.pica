@@ -1,0 +1,544 @@
+;---------------------------------------------------------------------------------
+; water.v.pica - Ocean vertex shader for PICA200 (New3DS), max 512 instructions.
+;
+; Technique (researched from mobile/stylized water + PICA200 hardware docs):
+;   - 3 summed Gerstner waves + character ripple, analytical normals
+;   - Wave amplitude attenuated by water depth (shallow water = small waves,
+;     also prevents flooding of the beach)
+;   - Water surface sinks below terrain where depth < 0 (shoreline clipping
+;     without discard, using the depth buffer)
+;   - Per-vertex water color: depth-based deep/shallow mix, Schlick fresnel
+;     sky reflection, shoreline foam band, distance fog to horizon color
+;   - Outputs view vector + normal quaternion so the PICA200 fragment
+;     lighting unit (MAESTRO-2G) adds per-pixel Blinn-Phong sun specular
+;     (secondary color = specular0 * D0_LUT(N·H)), combined in TEV stage 1.
+;
+; Inputs:
+;   v0 = base position (x, 0, z) world space
+;   v1.x = still-water depth = waterLevel(0) - terrainHeight(x,z)
+;          (negative on the beach, positive offshore)
+;
+; Uniforms:
+;   projection[4], view[4]
+;   reflectProjView[4] = projection * trueMirrorView (for reflection UV)
+;   waveParams[i] = (dir.x, dir.z, amplitude, frequency k)
+;   waveState[i]  = (angularSpeed w, steepness Q, phase, unused)
+;   timeConst     = (time, 1.0, 0.5, shadowPass)
+;   cameraPos     = (cam.x, cam.y, cam.z, unused)
+;   charData      = (char.x, char.z, rippleStrength, rippleAge)
+;   rippleData    = (amp, freq, speed, decay)
+;---------------------------------------------------------------------------------
+
+.fvec projection[4]
+.fvec view[4]
+.fvec reflectProjView[4]
+.fvec waveParams[3]
+.fvec waveState[3]
+.fvec timeConst
+.fvec cameraPos
+.fvec charData
+.fvec rippleData
+.fvec wakeDir
+.fvec detailUV
+.fvec skyColor
+.fvec tint
+.fvec cloudUV[2]
+.fvec breakers
+
+; ===== Constants =====
+.constf constants(0.0, 1.0, -1.0, 0.5)
+.alias  zeros    constants.xxxx
+.alias  ones     constants.yyyy
+.alias  half     constants.wwww
+
+.constf pi_const(3.14159265, 6.28318531, 0.15915494, 0.40528473)
+.alias  pi            pi_const.xxxx
+.alias  two_pi        pi_const.yyyy
+.alias  inv_two_pi    pi_const.zzzz
+.alias  four_over_pi2 pi_const.wwww
+
+.constf half_pi_const(1.57079633, 0.0, 0.0, 0.0)
+.alias  half_pi       half_pi_const.xxxx
+
+; Water palette
+.constf deepColor(0.012, 0.20, 0.36, 1.0)
+.constf shallowDiff(0.07, 0.43, 0.24, 0.0)
+.constf foamColor(0.92, 0.96, 1.00, 1.0)
+
+; Tweak constants: (attScale, attBase, depthMixScale, foamScale)
+.constf tweak(0.25, 0.10, 0.33, 0.48)
+; (foamDepth, -fogStart, fogScale, sinkScale)
+.constf tweak2(0.45, -70.0, 0.012, 2.0)
+; (alphaScale, alphaBase, reflDistort, dryLandMaskScale)
+.constf tweak3(0.35, 0.15, 0.095, 6.0)
+.constf rippleEpsilon(0.001, 0.0, 0.0, 0.0)
+
+; ===== Outputs =====
+.out outpos  position
+.out outclr  color
+.out outview view
+.out outnq   normalquat
+.out outruv  texcoord0.st
+.out -       texcoord0w outruv.p
+.out detail  texcoord1.st
+.out cloud   texcoord2.st
+
+; ===== Inputs =====
+.alias inpos   v0
+.alias indepth v1
+
+; ===== Register map =====
+; r0  = displacement accumulator -> later view-vector scratch
+; r1  = normal derivative accumulator -> later color scratch
+; r2  = phase -> fresnel scratch
+; r3  = sin(phase) -> color scratch
+; r4  = cos(phase) -> final color accumulator
+; r5  = sin/cos scratch -> world normal (kept)
+; r6  = sin/cos scratch -> color/quat scratch
+; r7  = sin/cos scratch -> color scratch
+; r8  = wave scratch -> quat scratch
+; r9  = effective amplitude -> quat output
+; r10 = base position (x, 0, z, depth) — kept whole shader
+; r11 = wave attenuation (during waves) -> final world position
+; r12 = waveParams copy -> view-space position
+; r13 = waveState copy -> r13.w saves wave height for foam
+; r14 = view-space normal
+
+.proc main
+    mov r10.xyz, inpos
+    mov r10.w,   indepth.x
+
+    ; ---- wave amplitude attenuation: att = max(depth*0.25 + 0.10, 0.10) ----
+    mul r11.x, tweak.x, r10.w
+    add r11.x, tweak.y, r11.x
+    max r11.x, tweak.y, r11.x
+
+    mov r0, zeros
+    mov r1, zeros
+
+; ============================================================
+; WAVE 0
+; ============================================================
+    mov r12, waveParams[0]
+    mov r13, waveState[0]
+    mul r9.x, r12.z, r11.x              ; A_eff = amplitude * att
+
+    ; phase = k * dot(D, xz) + w * t + phaseOffset
+    mul r2.x, r12.x, r10.x
+    mad r2.x, r12.y, r10.z, r2.x
+    mul r2.x, r12.w, r2.x
+    mad r2.x, r13.x, timeConst.x, r2.x
+    add r2.x, r2.x, r13.z
+
+    ; sin(phase): parabolic approximation, wrap to [-pi, pi]
+    mul r5.x, inv_two_pi, r2.x
+    add r5.x, half, r5.x
+    flr r5.x, r5.x
+    mul r5.x, two_pi, r5.x
+    add r5.x, r2.x, -r5.x
+    mov r6.x, -r5.x
+    max r6.x, r5.x, r6.x
+    add r7.x, pi, -r6.x
+    mul r7.x, r7.x, r5.x
+    mul r3.x, four_over_pi2, r7.x
+
+    ; cos(phase) = sin(phase + pi/2)
+    add r8.y, half_pi, r2.x
+    mul r5.x, inv_two_pi, r8.y
+    add r5.x, half, r5.x
+    flr r5.x, r5.x
+    mul r5.x, two_pi, r5.x
+    add r5.x, r8.y, -r5.x
+    mov r6.x, -r5.x
+    max r6.x, r5.x, r6.x
+    add r7.x, pi, -r6.x
+    mul r7.x, r7.x, r5.x
+    mul r4.x, four_over_pi2, r7.x
+
+    ; y displacement: A_eff * sin(phase)
+    mad r0.y, r9.x, r3.x, r0.y
+    ; horizontal displacement: Q * A_eff * D * cos(phase)
+    mul r8.x, r13.y, r9.x
+    mul r9.y, r8.x, r12.x
+    mad r0.x, r9.y, r4.x, r0.x
+    mul r9.y, r8.x, r12.y
+    mad r0.z, r9.y, r4.x, r0.z
+    ; normal derivative: D * A_eff * k * cos(phase)
+    mul r8.x, r9.x, r12.w
+    mul r8.x, r8.x, r4.x
+    mad r1.x, r12.x, r8.x, r1.x
+    mad r1.z, r12.y, r8.x, r1.z
+
+; ============================================================
+; WAVE 1
+; ============================================================
+    mov r12, waveParams[1]
+    mov r13, waveState[1]
+    mul r9.x, r12.z, r11.x
+
+    mul r2.x, r12.x, r10.x
+    mad r2.x, r12.y, r10.z, r2.x
+    mul r2.x, r12.w, r2.x
+    mad r2.x, r13.x, timeConst.x, r2.x
+    add r2.x, r2.x, r13.z
+
+    mul r5.x, inv_two_pi, r2.x
+    add r5.x, half, r5.x
+    flr r5.x, r5.x
+    mul r5.x, two_pi, r5.x
+    add r5.x, r2.x, -r5.x
+    mov r6.x, -r5.x
+    max r6.x, r5.x, r6.x
+    add r7.x, pi, -r6.x
+    mul r7.x, r7.x, r5.x
+    mul r3.x, four_over_pi2, r7.x
+
+    add r8.y, half_pi, r2.x
+    mul r5.x, inv_two_pi, r8.y
+    add r5.x, half, r5.x
+    flr r5.x, r5.x
+    mul r5.x, two_pi, r5.x
+    add r5.x, r8.y, -r5.x
+    mov r6.x, -r5.x
+    max r6.x, r5.x, r6.x
+    add r7.x, pi, -r6.x
+    mul r7.x, r7.x, r5.x
+    mul r4.x, four_over_pi2, r7.x
+
+    mad r0.y, r9.x, r3.x, r0.y
+    mul r8.x, r13.y, r9.x
+    mul r9.y, r8.x, r12.x
+    mad r0.x, r9.y, r4.x, r0.x
+    mul r9.y, r8.x, r12.y
+    mad r0.z, r9.y, r4.x, r0.z
+    mul r8.x, r9.x, r12.w
+    mul r8.x, r8.x, r4.x
+    mad r1.x, r12.x, r8.x, r1.x
+    mad r1.z, r12.y, r8.x, r1.z
+
+; ============================================================
+; WAVE 2
+; ============================================================
+    mov r12, waveParams[2]
+    mov r13, waveState[2]
+    mul r9.x, r12.z, r11.x
+
+    mul r2.x, r12.x, r10.x
+    mad r2.x, r12.y, r10.z, r2.x
+    mul r2.x, r12.w, r2.x
+    mad r2.x, r13.x, timeConst.x, r2.x
+    add r2.x, r2.x, r13.z
+
+    mul r5.x, inv_two_pi, r2.x
+    add r5.x, half, r5.x
+    flr r5.x, r5.x
+    mul r5.x, two_pi, r5.x
+    add r5.x, r2.x, -r5.x
+    mov r6.x, -r5.x
+    max r6.x, r5.x, r6.x
+    add r7.x, pi, -r6.x
+    mul r7.x, r7.x, r5.x
+    mul r3.x, four_over_pi2, r7.x
+
+    add r8.y, half_pi, r2.x
+    mul r5.x, inv_two_pi, r8.y
+    add r5.x, half, r5.x
+    flr r5.x, r5.x
+    mul r5.x, two_pi, r5.x
+    add r5.x, r8.y, -r5.x
+    mov r6.x, -r5.x
+    max r6.x, r5.x, r6.x
+    add r7.x, pi, -r6.x
+    mul r7.x, r7.x, r5.x
+    mul r4.x, four_over_pi2, r7.x
+
+    mad r0.y, r9.x, r3.x, r0.y
+    mul r8.x, r13.y, r9.x
+    mul r9.y, r8.x, r12.x
+    mad r0.x, r9.y, r4.x, r0.x
+    mul r9.y, r8.x, r12.y
+    mad r0.z, r9.y, r4.x, r0.z
+    mul r8.x, r9.x, r12.w
+    mul r8.x, r8.x, r4.x
+    mad r1.x, r12.x, r8.x, r1.x
+    mad r1.z, r12.y, r8.x, r1.z
+
+; ============================================================
+; Directional bow wave; zero wakeDir.xyz gives a radial jump impact.
+; ============================================================
+    mov r12, charData
+    mov r13, rippleData
+
+    add r8.x, r10.x, -r12.x           ; dx = x - char.x
+    add r8.z, r10.z, -r12.y           ; dz = z - char.z
+    mul r8.y, r8.x, r8.x
+    mad r8.y, r8.z, r8.z, r8.y        ; distSq
+    max r8.y, rippleEpsilon.x, r8.y   ; avoid rsq/rcp(0) at the ripple center
+    rsq r8.w, r8.y
+    rcp r8.w, r8.w                    ; dist
+
+    dp3 r2.x, wakeDir, r8
+    max r9.y, zeros.x, r2.x
+    mul r9.y, r9.y, r9.y
+    mul r9.y, wakeDir.w, r9.y
+    add r2.x, r8.w, r2.x
+    mul r2.x, r2.x, r13.y
+    mul r9.x, r12.w, r13.z            ; age * speed
+    add r2.x, r2.x, -r9.x             ; phase
+
+    ; sin(ripple phase)
+    mul r5.x, inv_two_pi, r2.x
+    add r5.x, half, r5.x
+    flr r5.x, r5.x
+    mul r5.x, two_pi, r5.x
+    add r5.x, r2.x, -r5.x
+    mov r6.x, -r5.x
+    max r6.x, r5.x, r6.x
+    add r7.x, pi, -r6.x
+    mul r7.x, r7.x, r5.x
+    mul r3.x, four_over_pi2, r7.x
+
+    ; spatial attenuation = 1 / (1 + distSq * decay)
+    mad r9.x, r8.y, r13.w, ones.x
+    add r9.x, r9.x, r9.y
+    rcp r9.x, r9.x
+    ; CPU supplies the attack and decay envelope.
+    mul r9.x, r9.x, r12.z
+    mul r9.x, r9.x, r13.x
+    mad r0.y, r9.x, r3.x, r0.y        ; ripple height
+
+    ; Slope of parabolic sine = (pi - 2*abs(wrapped phase))*4/pi^2.
+    ; Tilt the reflection and sun glints even at a zero crossing.
+    add r7.x, pi, -r6.x
+    add r7.x, r7.x, -r6.x
+    mul r7.x, four_over_pi2, r7.x
+    mul r7.x, r7.x, r13.y
+    mul r7.x, r7.x, r9.x
+    ; Gradient of distance + dot(direction, offset).
+    mov r12, wakeDir
+    mad r1.x, r12.x, r7.x, r1.x
+    mad r1.z, r12.z, r7.x, r1.z
+    rsq r6.x, r8.y
+    mul r7.x, r7.x, r6.x
+    mad r1.x, r8.x, r7.x, r1.x
+    mad r1.z, r8.z, r7.x, r1.z
+
+; ============================================================
+; FINAL WORLD POSITION (+ shoreline sink)
+; ============================================================
+    mov r13.w, r0.y                   ; save wave height for foam
+    add r11.xyz, r10, r0
+    mov r11.w, ones.x
+    mul r6.xy, detailUV, r11.xz
+    add detail.xy, detailUV.zw, r6
+
+    ; Sink water below terrain where depth < 0 (beach):
+    ; y += min(depth, 0) * sinkScale  → hidden by depth buffer
+    add r8.y, zeros.x, -r10.w         ; -depth
+    max r8.y, zeros.x, r8.y           ; max(-depth, 0)
+    add r8.y, zeros.x, -r8.y          ; min(depth, 0)
+    mul r8.y, tweak2.w, r8.y          ; * sinkScale
+    add r11.y, r11.y, r8.y
+    dp4 cloud.x, cloudUV[0], r11
+    dp4 cloud.y, cloudUV[1], r11
+
+; ============================================================
+; WORLD NORMAL: N = normalize(-dH/dx, 1, -dH/dz)
+; ============================================================
+    mov r5.x, -r1.x
+    mov r5.y, ones.x
+    mov r5.z, -r1.z
+    dp3 r6.x, r5, r5
+    rsq r6.x, r6.x
+    mul r5.xyz, r5, r6.x              ; r5 = world normal
+
+; ============================================================
+; VIEW-SPACE + CLIP-SPACE POSITION
+; ============================================================
+    dp4 r12.x, view[0], r11
+    dp4 r12.y, view[1], r11
+    dp4 r12.z, view[2], r11
+    dp4 r12.w, view[3], r11
+    mov outview, -r12                 ; vector vertex→camera (view space)
+
+    dp4 outpos.x, projection[0], r12
+    dp4 outpos.y, projection[1], r12
+    dp4 outpos.z, projection[2], r12
+    dp4 outpos.w, projection[3], r12
+
+    ; Identical displacement and projection for the depth-equal shadow pass.
+    mov r8, timeConst
+    cmp zeros, lt, lt, r8.w
+    jmpc cmp.x, shadowUV
+
+; ============================================================
+; REFLECTION UV (true planar Projection2D + normal distortion)
+; ============================================================
+; Project the SAME final world position that produced outpos, including wave
+; displacement and shoreline sink.  Using the undisplaced base position here
+; mixes two different world positions during perspective interpolation and
+; collapses the lookup toward the object/base on large water triangles.
+; Output raw homogeneous coordinates; Projection2D performs the divide after
+; PICA's perspective-correct interpolation using the main outpos.w.
+    mov r8, r11                       ; final displaced world position, w = 1
+    dp4 r12.x, reflectProjView[0], r8
+    dp4 r12.y, reflectProjView[1], r8
+    dp4 r12.w, reflectProjView[3], r8
+
+    ; NDC distortion, multiplied by w so it remains correct after projection.
+    mul r6.x, tweak3.z, r5.x
+    mul r6.x, r6.x, r12.w
+    add r12.x, r12.x, r6.x
+    mul r6.x, tweak3.z, r5.z
+    mul r6.x, r6.x, r12.w
+    add r12.y, r12.y, r6.x
+
+    add r6.x, r12.x, r12.w
+    mul outruv.x, half.x, r6.x
+    add r6.x, r12.y, r12.w
+    mul outruv.y, half.x, r6.x
+    mov outruv.z, r12.w               ; texcoord0w (outruv.p)
+    ; Sampler CLAMP_TO_EDGE handles coordinates outside the reflection target.
+
+; ============================================================
+; VIEW-SPACE NORMAL + QUATERNION ENCODE
+; (encoding copied from devkitPro fragment_light example)
+; ============================================================
+    dp3 r14.x, view[0], r5
+    dp3 r14.y, view[1], r5
+    dp3 r14.z, view[2], r5
+    dp3 r6.x, r14, r14
+    rsq r6.x, r6.x
+    mul r14.xyz, r14, r6.x            ; r14 = view-space normal
+
+    mov r9, constants.yxxx            ; (1, 0, 0, 0)
+    add r6, ones, r14.z               ; 1 + n.z
+    mul r6, half, r6                  ; (1 + n.z) / 2
+    cmp zeros, ge, ge, r6.x
+    rsq r6, r6.x
+    mul r8, half, r14                 ; n * 0.5
+    jmpc cmp.x, degenerate
+    rcp r9.z, r6.x
+    mul r9.xy, r8, r6
+degenerate:
+    mov outnq, r9
+
+; ============================================================
+; PER-VERTEX WATER COLOR
+; ============================================================
+    ; V = normalize(cameraPos - worldPos), keep distSq in r1.x
+    add r0.xyz, cameraPos, -r11
+    dp3 r1.x, r0, r0                  ; distSq
+    rsq r1.y, r1.x
+    mul r0.xyz, r0, r1.y              ; r0 = V̂
+
+    ; Fresnel (Schlick): f = (1 - N·V)^5
+    dp3 r1.z, r5, r0                  ; N·V
+    max r1.z, zeros.x, r1.z
+    add r1.w, ones.x, -r1.z           ; 1 - N·V
+    max r1.w, zeros.x, r1.w
+    mul r2.x, r1.w, r1.w              ; f2
+    mul r2.y, r2.x, r2.x              ; f4
+    mul r2.z, r2.y, r1.w              ; f5 = fresnel
+
+    ; Local water column changes with the passing crest. Keep the land
+    ; mask tied to the static beach, even during a storm.
+    mul r13.z, breakers.w, r13.w
+    add r13.z, r10.w, r13.z
+    mul r3.x, tweak.z, r13.z
+    max r3.x, zeros.x, r3.x
+    add r3.y, ones.x, -r3.x
+    max r3.y, zeros.x, r3.y
+    add r3.x, ones.x, -r3.y           ; t
+
+    ; r3.y = 1 - t, so sandbars are lighter than the open sea.
+    mul r4.xyz, shallowDiff, r3.y
+    add r4.xyz, deepColor, r4.xyz
+    mul r4.xyz, tint, r4.xyz
+
+    ; Limit double sky reflection when the fragment LUT drives the RTT.
+    mul r2.x, tint.w, r2.z
+    add r6.x, ones.x, -r2.x
+    mul r4.xyz, r4.xyz, r6.x
+    mul r7.xyz, skyColor, r2.x
+    add r4.xyz, r4.xyz, r7.xyz
+
+    ; shoreline foam
+    add r3.z, r10.w, r13.w            ; d = depth + waveY
+    add r6.y, tweak2.x, -r3.z
+    mul r6.y, tweak.w, r6.y
+    ; Whitecaps on high crests, threshold following the depth attenuation.
+    mul r7.x, breakers.x, r10.w
+    add r7.x, breakers.y, r7.x
+    add r7.x, r13.w, -r7.x
+    mul r7.x, breakers.z, r7.x
+    max r6.y, r6.y, r7.x
+    max r6.y, zeros.x, r6.y
+    add r6.z, ones.x, -r6.y
+    max r6.z, zeros.x, r6.z
+    add r6.y, ones.x, -r6.z           ; foam
+    mov r13.x, r6.y                   ; save foam for alpha
+    add r6.z, ones.x, -r6.y           ; 1 - foam
+    mul r4.xyz, r4.xyz, r6.z
+    mul r7.xyz, foamColor, r6.y
+    mul r7.xyz, tint, r7.xyz
+    add r4.xyz, r4.xyz, r7.xyz
+
+    ; distance fog to horizon color: fogT = clamp01((dist - 70) * 0.012)
+    rsq r6.x, r1.x
+    rcp r6.x, r6.x                    ; dist
+    add r6.y, tweak2.y, r6.x          ; dist - 70
+    mul r6.y, tweak2.z, r6.y          ; * 0.012
+    max r6.y, zeros.x, r6.y
+    add r6.z, ones.x, -r6.y
+    max r6.z, zeros.x, r6.z
+    add r6.y, ones.x, -r6.z           ; fogT
+    mov r13.y, r6.y                   ; save fogT for alpha
+    add r6.z, ones.x, -r6.y           ; 1 - fogT
+    mul r4.xyz, r4.xyz, r6.z
+    mul r7.xyz, skyColor, r6.y
+    add r4.xyz, r4.xyz, r7.xyz
+
+; ============================================================
+; ALPHA: depth-based transparency
+;   a = clamp01(depth * 0.35 + 0.15)   (shallows transparent, deep opaque)
+;   a += (1-a) * fresnel               (grazing angles reflect sky)
+;   a += (1-a) * foam                  (foam is opaque)
+;   a += (1-a) * fogT                  (distance is opaque)
+; ============================================================
+    mul r3.x, tweak3.x, r13.z
+    add r3.x, tweak3.y, r3.x
+    max r3.x, zeros.x, r3.x
+    add r3.y, ones.x, -r3.x
+    max r3.y, zeros.x, r3.y
+    add r3.x, ones.x, -r3.y           ; a
+    add r3.y, ones.x, -r3.x
+    mul r3.y, r3.y, r2.z              ; * fresnel
+    add r3.x, r3.x, r3.y
+    add r3.y, ones.x, -r3.x
+    mul r3.y, r3.y, r13.x             ; * foam
+    add r3.x, r3.x, r3.y
+    add r3.y, ones.x, -r3.x
+    mul r3.y, r3.y, r13.y             ; * fogT
+    add r3.x, r3.x, r3.y
+
+    ; Dry land (depth < 0) must never be painted by the water pass.  Without
+    ; this mask fresnel/foam/fog could make a submerged beach vertex opaque.
+    mul r3.y, tweak3.w, r10.w
+    max r3.y, zeros.x, r3.y
+    min r3.y, ones.x, r3.y
+    mul r3.x, r3.x, r3.y
+
+    mov outclr.xyz, r4.xyz
+    mov outclr.w, r3.x
+
+    end
+
+shadowUV:
+    dp4 outruv.x, reflectProjView[0], r11
+    dp4 outruv.y, reflectProjView[1], r11
+    dp4 outruv.z, reflectProjView[2], r11
+    mov outnq, constants.xxxy
+    mov outclr, ones
+    end
+.end

@@ -1,0 +1,14 @@
+build/
+*.3dsx
+*.cia
+*.elf
+*.smdh
+*.map
+*.d
+*.o
+*.shbin
+*_shbin.h
+*_h.h
+*_bin.h
+*.b
+romfs/gfx/

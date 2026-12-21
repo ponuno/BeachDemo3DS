@@ -1,0 +1,189 @@
+#include <3ds.h>
+#include <citro3d.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <math.h>
+
+#include "camera.h"
+#include "scene.h"
+#include "character.h"
+#include "water.h"
+#include "waterfx.h"
+#include "shadow.h"
+#include "daycycle.h"
+#include "footprints.h"
+#include "clouds.h"
+#include "rain.h"
+#include "sand.h"
+#include "storm.h"
+
+#define DISPLAY_WIDTH   400
+#define DISPLAY_HEIGHT  240
+
+#define DISPLAY_TRANSFER_FLAGS \
+    (GX_TRANSFER_FLIP_VERT(0) | GX_TRANSFER_OUT_TILED(0) | GX_TRANSFER_RAW_COPY(0) | \
+     GX_TRANSFER_IN_FORMAT(GX_TRANSFER_FMT_RGBA8) | GX_TRANSFER_OUT_FORMAT(GX_TRANSFER_FMT_RGB8) | \
+     GX_TRANSFER_SCALING(GX_TRANSFER_SCALE_NO))
+
+static C3D_RenderTarget* g_target = NULL;
+static C3D_RenderTarget* g_reflTarget = NULL;
+
+// Reflection target: half resolution, power-of-two dims (required for texture
+// sampling), same portrait orientation convention as the main target.
+#define REFL_TARGET_W  128
+#define REFL_TARGET_H  256
+
+// PICA200 has one user clip plane in addition to its fixed clip volume.
+// citro3d does not expose a wrapper for it, so program the registers directly.
+// The plane is transformed from world space into clip space; keeping dot>=0
+// means keeping the ORIGINAL world-space geometry above the water (Y >= 0).
+static void SetReflectionClipPlane(bool enabled)
+{
+    if (!enabled) {
+        GPUCMD_AddWrite(GPUREG_FRAGOP_CLIP, 0);
+        return;
+    }
+
+    C3D_Mtx clipMatrix, inv;
+    Mtx_Multiply(&clipMatrix, Camera_GetProjMatrix(),
+                 Camera_GetReflectViewMatrix());
+    Mtx_Copy(&inv, &clipMatrix);
+    if (Mtx_Inverse(&inv) == 0.0f) {
+        GPUCMD_AddWrite(GPUREG_FRAGOP_CLIP, 0);
+        return;
+    }
+    Mtx_Transpose(&inv);
+
+    const C3D_FVec worldPlane = FVec4_New(0.0f, 1.0f, 0.0f, 0.0f);
+    const C3D_FVec c = Mtx_MultiplyFVec4(&inv, worldPlane);
+    const u32 coeff[4] = {
+        f32tof24(c.x), f32tof24(c.y), f32tof24(c.z), f32tof24(c.w)
+    };
+    GPUCMD_AddIncrementalWrites(GPUREG_FRAGOP_CLIP_DATA0, coeff, 4);
+    GPUCMD_AddWrite(GPUREG_FRAGOP_CLIP, 1);
+}
+
+//---------------------------------------------------------------------------------
+int main(int argc, char** argv)
+//---------------------------------------------------------------------------------
+{
+    gfxInitDefault();
+    C3D_Init(C3D_DEFAULT_CMDBUF_SIZE);
+
+    g_target = C3D_RenderTargetCreate(DISPLAY_HEIGHT, DISPLAY_WIDTH,
+        GPU_RB_RGBA8, GPU_RB_DEPTH24_STENCIL8);
+    C3D_RenderTargetSetOutput(g_target, GFX_TOP, GFX_LEFT, DISPLAY_TRANSFER_FLAGS);
+
+    // Planar reflection target. C3D_RenderTargetCreateFromTex is unusable in
+    // Azahar (needs a VRAM texture), so we render into a regular VRAM target
+    // and wrap its color buffer as a texture on the water side.
+    g_reflTarget = C3D_RenderTargetCreate(REFL_TARGET_W, REFL_TARGET_H,
+        GPU_RB_RGBA8, GPU_RB_DEPTH24_STENCIL8);
+
+    Camera_Init();
+    Scene_Init();
+    Character_Init();
+    Water_Init();
+    bool fxReady = WaterFX_Init();
+    if (fxReady) Footprints_Init();
+    Shadow_Init();
+    if (fxReady) Clouds_Init();
+    if (fxReady) Rain_Init();
+
+    if (g_reflTarget)
+        Water_SetReflectionSource(g_reflTarget);
+
+    // CRITICAL: Call Camera_Update once before first render so g_view is valid.
+    Camera_Update(0.016f);
+
+    u32 frameCount = 0;
+    DayCycle_Init(svcGetSystemTick());
+    float deltaTime = 1.0f / 60.0f;
+
+    while (aptMainLoop())
+    {
+        hidScanInput();
+        if (hidKeysDown() & KEY_START) break;
+
+        // Wait before rewriting the shared caster VBOs. Shadow, main and
+        // reflection passes must all see the same character and gull poses.
+        if (!C3D_FrameBegin(C3D_FRAME_SYNCDRAW))
+            continue;
+
+        u64 ticks = svcGetSystemTick();
+        Camera_Update(deltaTime);
+        Rain_Update(ticks, (hidKeysDown() & KEY_DUP) != 0);
+        DayCycle_Update(ticks, (hidKeysDown() & KEY_X) != 0);
+        u32 skyClear = DayCycle_Get()->clearColor;
+        // Ocean uses RGB only. Alpha marks actual models for the puddles.
+        u32 reflectionClear = skyClear & 0xffffff00u;
+        Character_Update(deltaTime);
+        Scene_Update(deltaTime);
+        Water_Update(deltaTime);
+        WaterFX_Update(deltaTime);
+        Clouds_Update(deltaTime);
+
+        // Initialize the read-back texture before its first use.  Later frames
+        // deliberately do not clear it before the main pass.
+        if (frameCount == 0 && g_reflTarget)
+            C3D_RenderTargetClear(g_reflTarget, C3D_CLEAR_ALL, reflectionClear, 0);
+
+        SetReflectionClipPlane(false);
+        Shadow_Render();
+        Clouds_Accumulate();
+
+        //--- Main pass (uses last frame's reflection) ---
+        C3D_RenderTargetClear(g_target, C3D_CLEAR_ALL, skyClear, 0);
+        C3D_FrameDrawOn(g_target);
+        Scene_Render();
+        Rain_Fog(false);
+        Footprints_Render(deltaTime);
+        Rain_Fog(true);
+        Character_Render();
+        Water_Render();
+        Rain_Fog(false);
+        WaterFX_Render();
+        Rain_Render();
+
+        //--- Reflection pass for the next frame ---
+        if (g_reflTarget) {
+            // Submit and flush the main command list before binding the RTT.
+            // No CPU wait is needed: the next FrameBegin waits for this queue.
+            C3D_FrameSplit(GX_CMDLIST_FLUSH);
+            C3D_RenderTargetClear(g_reflTarget, C3D_CLEAR_ALL, reflectionClear, 0);
+            C3D_FrameDrawOn(g_reflTarget);
+            SetReflectionClipPlane(true);
+            Camera_SetReflectionMode(true);
+            Storm_DrawBolt();
+            Rain_Fog(true);
+            Scene_RenderReflection();
+            Character_Render();
+            Sand_CaptureReflection(g_reflTarget);
+            Rain_Fog(false);
+            Camera_SetReflectionMode(false);
+            SetReflectionClipPlane(false);
+        }
+
+        /* All dynamic linear buffers are explicitly flushed by their owners.
+         * Do not flush the entire linear heap every frame: that is expensive
+         * and can make an otherwise 60 Hz loop fall back to 30 FPS. */
+        C3D_FrameEnd(GX_CMDLIST_FLUSH);
+
+        frameCount++;
+    }
+
+    Rain_Destroy();
+    Clouds_Destroy();
+    Shadow_Destroy();
+    Footprints_Destroy();
+    WaterFX_Destroy();
+    Water_Destroy();
+    Character_Destroy();
+    Scene_Destroy();
+    if (g_reflTarget) C3D_RenderTargetDelete(g_reflTarget);
+    C3D_RenderTargetDelete(g_target);
+    C3D_Fini();
+    gfxExit();
+    return 0;
+}

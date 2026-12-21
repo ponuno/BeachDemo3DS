@@ -1,0 +1,74 @@
+; Wet terrain only. RGB carries damp diffuse albedo; alpha carries the
+; view-dependent film response for the fragment combiners.
+.fvec projection[4]
+.fvec view[4]
+.fvec lightUV[4]
+.fvec cloudUV[2]
+.fvec eye
+.fvec light
+.fvec damp
+.constf k(0.0, 1.0, 2.0, 0.0001)
+.constf film(0.15, 0.72, 0.0, 0.0)
+
+.out pos position
+.out color color
+.out shadow texcoord0.st
+.out - texcoord0w shadow.p
+.out patch texcoord1.st
+.out cloud texcoord2.st
+
+.proc main
+    mov r0.xyz, v0
+    mov r0.w, k.y
+    dp4 r1.x, view[0], r0
+    dp4 r1.y, view[1], r0
+    dp4 r1.z, view[2], r0
+    dp4 r1.w, view[3], r0
+    dp4 pos.x, projection[0], r1
+    dp4 pos.y, projection[1], r1
+    dp4 pos.z, projection[2], r1
+    dp4 pos.w, projection[3], r1
+    dp4 shadow.x, lightUV[0], r0
+    dp4 shadow.y, lightUV[1], r0
+    dp4 shadow.z, lightUV[2], r0
+    dp4 cloud.x, cloudUV[0], r0
+    dp4 cloud.y, cloudUV[1], r0
+    mul patch.xy, eye.w, r0.xz
+
+    ; v2 = unit terrain normal and local water retention.
+    mov r2, v2
+    mul r3.xyz, damp, r2.w
+    add r3.xyz, k.y, -r3
+    mul color.xyz, v1, r3
+
+    ; V and R = 2(N.V)N - V, in world space.
+    add r4.xyz, eye, -r0
+    dp3 r4.w, r4, r4
+    max r4.w, k.w, r4.w
+    rsq r4.w, r4.w
+    mul r4.xyz, r4, r4.w
+    dp3 r5.x, r2, r4
+    max r5.x, k.x, r5.x
+    min r5.x, k.y, r5.x
+    mul r5.y, k.z, r5.x
+    mul r6.xyz, r2, r5.y
+    add r6.xyz, r6, -r4
+    dp3 r5.z, light, r6
+    max r5.z, k.x, r5.z
+    ; Broad specular lobe (R.L)^16 survives interpolation on the dune mesh.
+    mul r5.z, r5.z, r5.z
+    mul r5.z, r5.z, r5.z
+    mul r5.z, r5.z, r5.z
+    mul r5.z, r5.z, r5.z
+    mul r5.z, light.w, r5.z
+    ; Grazing angles reflect more skylight, even under cloud cover.
+    add r5.x, k.y, -r5.x
+    mul r5.x, r5.x, r5.x
+    mul r5.x, film.y, r5.x
+    add r5.x, film.x, r5.x
+    add r5.x, r5.x, r5.z
+    min r5.x, k.y, r5.x
+    mul r5.x, r5.x, r2.w
+    mul color.w, damp.w, r5.x
+    end
+.end

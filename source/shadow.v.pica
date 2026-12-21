@@ -1,0 +1,16 @@
+; Shadow Maestro stores the nearest fragment depth when green is zero.
+.fvec lightClip[4]
+.constf black(0.0, 0.0, 0.0, 1.0)
+.out outpos position
+.out outclr color
+
+.proc main
+    mov r0.xyz, v0
+    mov r0.w, black.w
+    dp4 outpos.x, lightClip[0], r0
+    dp4 outpos.y, lightClip[1], r0
+    dp4 outpos.z, lightClip[2], r0
+    dp4 outpos.w, lightClip[3], r0
+    mov outclr, black
+    end
+.end
