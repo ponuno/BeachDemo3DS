@@ -18,9 +18,46 @@
 #include "sand.h"
 #include "storm.h"
 #include "fx.h"
+#include "surface_noise.h"
+#include "campfire.h"
 
 #define DISPLAY_WIDTH   400
 #define DISPLAY_HEIGHT  240
+
+static const char* onOff(bool enabled) { return enabled ? "ON" : "OFF"; }
+
+// Read the actual settings after all subsystems have handled this press.
+// The bottom console is single-buffered; redraw only on mode changes.
+static void drawControls(void)
+{
+    const char* weather = Rain_StormRequested() ? "Storm" :
+                          Rain_Requested() ? "Rain" : "Clear";
+    printf("\x1b[2J\x1b[H"
+           "\n \x1b[36;1mWATER DEMO        \x1b[0mWeather: %s\n"
+           " --------------------------------------\n"
+           " Circle Pad   Move     A       Jump\n"
+           " C-Stick      Look     L / R   Zoom\n"
+           " X            +1 hour  START   Exit\n"
+           "\n \x1b[36;1mWEATHER & SKY\x1b[0m\n"
+           " D-Pad Up     Rain     Left    Storm\n"
+           "       Down   New sky  Right   Puddles\n"
+           "\n B       Clouds       %s\n"
+           " SELECT  Cloud mode   %s\n"
+           " Right   Wet sand     %s\n"
+           "\n \x1b[36;1mLIGHTING & DETAIL\x1b[0m\n"
+           " Y       Shadows      %s\n"
+           " ZL      Point light  %s\n"
+           " ZR      Fine detail  %s\n"
+           "\n --------------------------------------\n"
+           " \x1b[36;1mTAP LEFT           | TAP RIGHT\x1b[0m\n"
+           " Surface pattern    | Water reflection\n"
+           " %-18s | %s",
+           weather, onOff(Clouds_Enabled()), Clouds_UsingGas() ? "Gas" : "Standard",
+           Scene_PuddlesEnabled() ? "Puddles" : "Soft sheen",
+           onOff(Shadow_IsEnabled()), onOff(Campfire_PointLightEnabled()),
+           onOff(Scene_DetailsEnabled()), onOff(SurfaceNoise_Enabled()),
+           Water_OpticalEnabled() ? "Angle-based" : "Fixed blend");
+}
 
 // One background and five 3x5 glyphs, batched into a single draw.
 static FXVertex* fpsVerts;
@@ -125,7 +162,9 @@ static void SetReflectionClipPlane(bool enabled)
 int main(int argc, char** argv)
 //---------------------------------------------------------------------------------
 {
+    osSetSpeedupEnable(true);
     gfxInitDefault();
+    consoleInit(GFX_BOTTOM, NULL);
     C3D_Init(C3D_DEFAULT_CMDBUF_SIZE);
 
     g_target = C3D_RenderTargetCreate(DISPLAY_HEIGHT, DISPLAY_WIDTH,
@@ -139,10 +178,12 @@ int main(int argc, char** argv)
         GPU_RB_RGBA8, GPU_RB_DEPTH24_STENCIL8);
 
     Camera_Init();
+    SurfaceNoise_Init();
     Scene_Init();
     Character_Init();
     Water_Init();
     bool fxReady = WaterFX_Init();
+    if (fxReady) Scene_InitCampfire();
     if (fxReady) Footprints_Init();
     Shadow_Init();
     if (fxReady) Clouds_Init();
@@ -157,7 +198,7 @@ int main(int argc, char** argv)
 
     u32 frameCount = 0;
     DayCycle_Init(svcGetSystemTick());
-    float deltaTime = 1.0f / 60.0f;
+    u64 lastFrame = 0;
 
     while (aptMainLoop())
     {
@@ -170,6 +211,16 @@ int main(int argc, char** argv)
             continue;
 
         u64 ticks = svcGetSystemTick();
+        float deltaTime = lastFrame ? fminf((ticks-lastFrame)/(float)SYSCLOCK_ARM11, 0.05f)
+                                    : 1.0f/60.0f;
+        lastFrame = ticks;
+        if (hidKeysDown() & KEY_ZL) Campfire_TogglePointLight();
+        if (hidKeysDown() & KEY_TOUCH) {
+            touchPosition touch;
+            hidTouchRead(&touch);
+            if (touch.px<160) SurfaceNoise_Toggle();
+            else Water_ToggleOptical();
+        }
         Camera_Update(deltaTime);
         Rain_Update(ticks, (hidKeysDown() & KEY_DUP) != 0);
         DayCycle_Update(ticks, (hidKeysDown() & KEY_X) != 0);
@@ -189,6 +240,9 @@ int main(int argc, char** argv)
 
         SetReflectionClipPlane(false);
         Shadow_Render();
+        if (!frameCount || (hidKeysDown() & (KEY_B | KEY_Y | KEY_ZL | KEY_ZR |
+                KEY_SELECT | KEY_DUP | KEY_DLEFT | KEY_DRIGHT | KEY_TOUCH)))
+            drawControls();
         Clouds_Accumulate();
 
         //--- Main pass (uses last frame's reflection) ---

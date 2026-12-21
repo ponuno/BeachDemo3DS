@@ -78,9 +78,11 @@ void Camera_Update(float deltaTime)
     float cx = (float)cstick.dx / 156.0f;
     float cy = (float)cstick.dy / 156.0f;
 
-    // Deadzone
-    if (fabsf(cx) < 0.15f) cx = 0.0f;
-    if (fabsf(cy) < 0.15f) cy = 0.0f;
+    // Rescale from the dead zone so a slight nudge starts a slow orbit.
+    float length = sqrtf(cx*cx + cy*cy);
+    float scale = length > 0.15f ? (fminf(length,1.0f)-0.15f)/(0.85f*length) : 0;
+    cx *= scale;
+    cy *= scale;
 
     g_camYaw   -= cx * 2.2f * deltaTime;
     g_camPitch += cy * 1.4f * deltaTime;
@@ -147,6 +149,11 @@ void Camera_Update(float deltaTime)
 void Camera_SetReflectionMode(bool enabled)
 {
     g_reflectionMode = enabled;
+}
+
+float Camera_GetYaw(void)
+{
+    return g_camYaw;
 }
 
 const C3D_Mtx* Camera_GetViewMatrix(void)

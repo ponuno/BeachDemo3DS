@@ -6,6 +6,8 @@
 #include <math.h>
 
 #include "scene.h"
+#include "campfire.h"
+#include "fx.h"
 #include "camera.h"
 #include "shadow.h"
 #include "daycycle.h"
@@ -17,7 +19,7 @@
 //---------------------------------------------------------------------------------
 // Sunny beach scene: sky dome with sun glow and clouds, dune terrain with a hill,
 // underwater sandbars, palm trees, rocks and sea stacks, distant islands,
-// beach props (umbrella, towel, driftwood, starfish, beach ball), grass tufts
+// beach props (umbrella, driftwood, starfish), grass tufts
 // and animated seagulls. Wet terrain adds a normal/retention stream.
 //---------------------------------------------------------------------------------
 
@@ -62,7 +64,7 @@ static void*        g_terrainVbo = NULL;
 //--- Static props (rocks, palms, islands, umbrella, grass, ...) ------------------
 // All merged into one VBO, drawn with a single DrawArrays call.
 
-#define PROPS_MAX_VERTS 9000
+#define PROPS_MAX_VERTS 11000
 static SceneVertex* g_propsVerts = NULL;
 static int          g_propsVertCount = 0;
 static void*        g_propsVbo = NULL;
@@ -386,10 +388,6 @@ static void buildTerrain(void)
         }
     }
 
-    g_terrainVbo = linearAlloc(g_terrainVertCount * sizeof(SceneVertex));
-    memcpy(g_terrainVbo, g_terrainVerts, g_terrainVertCount * sizeof(SceneVertex));
-    GSPGPU_FlushDataCache((u32*)g_terrainVbo, g_terrainVertCount * sizeof(SceneVertex));
-
     u16* linearIndices = (u16*)linearAlloc(g_terrainIndexCount * sizeof(u16));
     memcpy(linearIndices, g_terrainIndices, g_terrainIndexCount * sizeof(u16));
     GSPGPU_FlushDataCache((u32*)linearIndices, g_terrainIndexCount * sizeof(u16));
@@ -399,44 +397,43 @@ static void buildTerrain(void)
 
 //--- Rocks ------------------------------------------------------------------------
 
+// Approximate the sky blocked around a prop, once before terrain upload.
+static void bakeContact(float x,float z,float radius,float strength)
+{
+    for (int i=0;i<g_terrainVertCount;++i) {
+        SceneVertex* v=&g_terrainVerts[i];
+        float dx=v->pos[0]-x, dz=v->pos[2]-z;
+        float f=1-(dx*dx+dz*dz)/(radius*radius);
+        if (f>0) for (int c=0;c<3;++c) v->color[c]*=1-strength*f*f;
+    }
+}
+
 static int addRock(SceneVertex* verts, int v, float cx, float cy, float cz,
                    float radius, float stretchY, int seed)
 {
-    const float baseVerts[6][3] = {
-        { 1, 0, 0}, {-1, 0, 0},
-        { 0, 1, 0}, { 0,-1, 0},
-        { 0, 0, 1}, { 0, 0,-1},
-    };
-    const int faces[8][3] = {
-        {0, 2, 4}, {4, 2, 1}, {1, 2, 5}, {5, 2, 0},
-        {0, 4, 3}, {4, 1, 3}, {1, 5, 3}, {5, 0, 3},
-    };
-
-    float noise[6];
-    for (int i = 0; i < 6; i++) {
-        unsigned h = (unsigned)(seed * 31 + i * 17);
-        h = h * 1103515245 + 12345;
-        noise[i] = 0.75f + ((h >> 16) & 0xFF) / 255.0f * 0.5f;
+    // Broad buried base, uneven shoulders and an off-centre weathered cap.
+    float base[7][3], shoulder[7][3], cap[7][3];
+    float h=radius*stretchY, lean=.24f*radius*sinf(seed);
+    float top[3]={cx+lean,cy+.72f*h,cz};
+    for (int i=0;i<7;++i) {
+        float a=i*2*M_PI/7+seed;
+        float r=radius*(.91f+.16f*sinf(3*a+seed));
+        float x=r*cosf(a), z=.83f*r*sinf(a);
+        float rise=.15f*sinf(2*a+seed);
+        memcpy(base[i],(float[]){cx+x,cy-.65f*h,cz+z},sizeof(base[i]));
+        memcpy(shoulder[i],(float[]){cx+.91f*x,cy+(.13f+rise)*h,cz+.91f*z},sizeof(base[i]));
+        memcpy(cap[i],(float[]){cx+lean+.54f*x,cy+(.57f+rise)*h,cz+.54f*z},sizeof(base[i]));
     }
-
-    const float rockCol[3] = { 0.45f, 0.42f, 0.38f };
-    const float shade[8] = {1.0f, 0.8f, 0.9f, 0.7f, 0.85f, 0.65f, 0.75f, 0.6f};
-
-    for (int f = 0; f < 8; f++) {
-        for (int k = 0; k < 3; k++) {
-            int vi = faces[f][k];
-            float nx = baseVerts[vi][0] * noise[vi] * radius;
-            float ny = baseVerts[vi][1] * noise[vi] * radius * 0.7f * stretchY;
-            float nz = baseVerts[vi][2] * noise[vi] * radius;
-
-            verts[v].pos[0] = cx + nx;
-            verts[v].pos[1] = cy + ny;
-            verts[v].pos[2] = cz + nz;
-            verts[v].color[0] = rockCol[0] * shade[f];
-            verts[v].color[1] = rockCol[1] * shade[f];
-            verts[v].color[2] = rockCol[2] * shade[f];
-            v++;
-        }
+    for (int i=0;i<7;++i) {
+        int j=(i+1)%7;
+        float s=.87f+.13f*cosf(i*2*M_PI/7+seed);
+        float dark[]={.33f*s,.32f*s,.30f*s}, mid[]={.53f*s,.49f*s,.43f*s};
+        float light[]={.67f*s,.61f*s,.51f*s};
+        float foot[]={.58f*dark[0],.58f*dark[1],.58f*dark[2]};
+        v=emitTri(verts,v,base[i],foot,base[j],foot,shoulder[j],dark);
+        v=emitTri(verts,v,base[i],foot,shoulder[j],dark,shoulder[i],dark);
+        v=emitQuad(verts,v,shoulder[i],shoulder[j],cap[j],cap[i],mid);
+        v=emitTri(verts,v,cap[i],light,cap[j],light,top,light);
     }
     return v;
 }
@@ -473,7 +470,8 @@ static int addPalm(SceneVertex* verts, int v, float bx, float bz,
 
     // Trunk: ring quads with alternating shades (palm ring texture).
     for (int i = 0; i < NSEG; i++) {
-        float shade = (i & 1) ? 0.82f : 1.0f;
+        static const float occlusion[]={.71f,1,1,1,1,.91f,.64f};
+        float shade = ((i & 1) ? 0.82f : 1.0f)*occlusion[i];
         float col[3] = { 0.42f * shade, 0.30f * shade, 0.16f * shade };
         for (int s = 0; s < NSIDE; s++) {
             float a0 = (float)s / (float)NSIDE * 2.0f * (float)M_PI;
@@ -491,30 +489,31 @@ static int addPalm(SceneVertex* verts, int v, float bx, float bz,
     crowns[seed-1][0] = tx;
     crowns[seed-1][1] = ty;
     crowns[seed-1][2] = tz;
-    const int NFROND = 7;
+    const int NFROND = 10;
     const int FSEG = 4;
     for (int f = 0; f < NFROND; f++) {
         float ang = (float)f / (float)NFROND * 2.0f * (float)M_PI + (float)seed * 0.7f;
         float dx = cosf(ang), dz = sinf(ang);
         float sx = -dz, sz = dx; // side vector
-        float flen = 1.7f + 0.3f * (float)((seed + f) & 1);
+        float flen = (f&1 ? 1.65f : 2.12f)+.14f*sinf(seed+f*3.7f);
         float flutter = gale*sinf(9.4f*palmTime+seed+f*2.7f);
         float shade = 0.85f + 0.15f * ((float)(f & 1));
-        float colBase[3] = { 0.16f * shade, 0.42f * shade, 0.12f * shade };
-        float colTip[3]  = { 0.30f * shade, 0.60f * shade, 0.18f * shade };
+        float colBase[3] = { 0.065f * shade, 0.25f * shade, 0.15f * shade };
+        float colTip[3]  = { 0.47f * shade, 0.68f * shade, 0.23f * shade };
 
-        float prevL[3], prevR[3];
+        float prevL[3], prevR[3], prevM[3];
         for (int k = 0; k <= FSEG; k++) {
             float t = (float)k / (float)FSEG;
             float dist = flen * t;
-            float droop = t * t * 0.85f;
+            float droop = t * t * (f&1 ? 1.22f : 1.92f);
             float sweep = (0.68f*gale+0.16f*flutter)*t*t;
             float cx = tx + dx*dist*(1-0.27f*gale*t)+sweep;
-            float cy = ty+0.15f*t-droop+(0.29f*flutter-0.39f*gale*dx)*t*t;
+            float cy = ty+1.08f*t-droop+(0.29f*flutter-0.39f*gale*dx)*t*t;
             float cz = tz + dz*dist+0.31f*sweep;
-            float w = 0.26f * (1.0f - t * 0.85f);
-            float curL[3] = { cx + sx * w, cy + w * 0.35f, cz + sz * w };
-            float curR[3] = { cx - sx * w, cy + w * 0.35f, cz - sz * w };
+            float w = (.09f+1.02f*t)*(1-t);
+            float curL[3] = { cx + sx * w, cy - w * 0.45f, cz + sz * w };
+            float curR[3] = { cx - sx * w, cy - w * 0.45f, cz - sz * w };
+            float curM[3] = { cx,cy,cz };
             if (k > 0) {
                 float t0 = (float)(k - 1) / (float)FSEG;
                 float c0[3] = {
@@ -527,10 +526,16 @@ static int addPalm(SceneVertex* verts, int v, float bx, float bz,
                     colBase[1] + (colTip[1] - colBase[1]) * t,
                     colBase[2] + (colTip[2] - colBase[2]) * t
                 };
-                // two triangles with gradient colors
-                v = emitTri(verts, v, prevL, c0, curL, c1, curR, c1);
-                v = emitTri(verts, v, prevL, c0, curR, c1, prevR, c0);
+                // Fold each leaf along a raised, lighter midrib.
+                float edge[3]={.7f*c0[0],.78f*c0[1],.75f*c0[2]};
+                v = emitTri(verts,v,prevL,edge,curM,c1,prevM,c0);
+                v = emitTri(verts,v,prevR,edge,prevM,c0,curM,c1);
+                if (k<FSEG) {
+                    v = emitTri(verts,v,prevL,edge,curL,c0,curM,c1);
+                    v = emitTri(verts,v,prevR,edge,curM,c1,curR,c0);
+                }
             }
+            memcpy(prevM,curM,sizeof(curM));
             prevL[0] = curL[0]; prevL[1] = curL[1]; prevL[2] = curL[2];
             prevR[0] = curR[0]; prevR[1] = curR[1]; prevR[2] = curR[2];
         }
@@ -569,15 +574,16 @@ float Scene_UmbrellaHeight(float x, float z)
     float dx = x-umbrellaX, dz = z-umbrellaZ;
     float d2 = dx*dx+dz*dz;
     if (d2>umbrellaR*umbrellaR) return -100;
-    return umbrellaTop-0.5f*sqrtf(d2)/umbrellaR;
+    float t=sqrtf(d2)/umbrellaR;
+    return umbrellaTop-(t<.6f ? .25f*t : .15f+.875f*(t-.6f));
 }
 
 static int addUmbrella(SceneVertex* verts, int v, float bx, float bz)
 {
     float by = terrainHeight(bx, bz);
-    const float poleH = 2.1f;
+    const float poleH = 2.35f;
     const float poleR = 0.045f;
-    const float poleCol[3] = { 0.85f, 0.85f, 0.82f };
+    const float poleCol[3] = { 0.65f, 0.48f, 0.30f };
 
     // Pole: 4-sided prism.
     for (int s = 0; s < 4; s++) {
@@ -590,11 +596,11 @@ static int addUmbrella(SceneVertex* verts, int v, float bx, float bz)
         v = emitQuad(verts, v, p0, p1, p2, p3, poleCol);
     }
 
-    // Canopy: cone with alternating red/white segments.
-    const int NSEG = 10;
+    // Curved coral and canvas panels with a shaded fabric hem.
+    const int NSEG = 20;
     const float rimR = umbrellaR;
-    const float rimY = by + poleH - 0.25f;
-    const float apexY = by + poleH + 0.25f;
+    const float rimY = by + poleH - 0.5f;
+    const float apexY = by + poleH;
     umbrellaTop = apexY;
     float apex[3] = { bx, apexY, bz };
     for (int s = 0; s < NSEG; s++) {
@@ -603,39 +609,22 @@ static int addUmbrella(SceneVertex* verts, int v, float bx, float bz)
         // Scalloped rim: mid-edge droops slightly.
         float r0[3] = { bx + cosf(a0) * rimR, rimY, bz + sinf(a0) * rimR };
         float r1[3] = { bx + cosf(a1) * rimR, rimY, bz + sinf(a1) * rimR };
-        const float* col = (s & 1) ? (const float[]){ 0.95f, 0.93f, 0.88f }
-                                   : (const float[]){ 0.85f, 0.18f, 0.14f };
-        v = emitTri(verts, v, apex, col, r0, col, r1, col);
-        // Small drooping valance at the rim.
-        float mid[3] = { bx + cosf((a0 + a1) * 0.5f) * rimR * 1.02f,
-                         rimY - 0.18f,
-                         bz + sinf((a0 + a1) * 0.5f) * rimR * 1.02f };
-        v = emitTri(verts, v, r0, col, mid, col, r1, col);
+        const float* col = (s & 2) ? (const float[]){ .99f,.94f,.79f }
+                                   : (const float[]){ .91f,.44f,.31f };
+        float m0[]={bx+.6f*rimR*cosf(a0),apexY-.15f,bz+.6f*rimR*sinf(a0)};
+        float m1[]={bx+.6f*rimR*cosf(a1),apexY-.15f,bz+.6f*rimR*sinf(a1)};
+        float h0[]={r0[0],rimY-(s&1 ? .13f : .06f),r0[2]};
+        float h1[]={r1[0],rimY-(s&1 ? .06f : .13f),r1[2]};
+        float hem[]={.76f*col[0],.72f*col[1],.68f*col[2]};
+        v=emitTri(verts,v,apex,col,m0,col,m1,col);
+        v=emitTri(verts,v,m0,col,r0,hem,r1,hem);
+        v=emitTri(verts,v,m0,col,r1,hem,m1,col);
+        v=emitQuad(verts,v,r0,h0,h1,r1,hem);
     }
     return v;
 }
 
-//--- Towel, driftwood, starfish, beach ball -------------------------------------------
-
-static int addTowel(SceneVertex* verts, int v, float bx, float bz, float rot)
-{
-    float by = terrainHeight(bx, bz) + 0.03f;
-    float cs = cosf(rot), sn = sinf(rot);
-    const float hw = 0.95f, hh = 0.45f;
-    // Two stripes along the length.
-    const float colA[3] = { 0.20f, 0.45f, 0.85f };
-    const float colB[3] = { 0.95f, 0.90f, 0.60f };
-    for (int s = 0; s < 2; s++) {
-        float z0 = -hh + s * hh;
-        float z1 = z0 + hh;
-        float p0[3] = { bx + (-hw * cs - z0 * sn), by, bz + (-hw * sn + z0 * cs) };
-        float p1[3] = { bx + ( hw * cs - z0 * sn), by, bz + ( hw * sn + z0 * cs) };
-        float p2[3] = { bx + ( hw * cs - z1 * sn), by, bz + ( hw * sn + z1 * cs) };
-        float p3[3] = { bx + (-hw * cs - z1 * sn), by, bz + (-hw * sn + z1 * cs) };
-        v = emitQuad(verts, v, p0, p1, p2, p3, (s & 1) ? colB : colA);
-    }
-    return v;
-}
+//--- Driftwood and starfish -----------------------------------------------------------
 
 static int addDriftwood(SceneVertex* verts, int v, float bx, float bz, float rot)
 {
@@ -689,29 +678,6 @@ static int addStarfish(SceneVertex* verts, int v, float bx, float bz, float rot)
     for (int k = 0; k < 10; k++) {
         int k2 = (k + 1) % 10;
         v = emitTri(verts, v, center, colC, rim[k], col, rim[k2], col);
-    }
-    return v;
-}
-
-static int addBeachBall(SceneVertex* verts, int v, float bx, float bz)
-{
-    float by = terrainHeight(bx, bz) + 0.32f;
-    const float r = 0.32f;
-    const float cols[6][3] = {
-        { 0.90f, 0.15f, 0.12f }, { 0.95f, 0.95f, 0.90f },
-        { 0.15f, 0.35f, 0.85f }, { 0.95f, 0.80f, 0.15f },
-        { 0.15f, 0.60f, 0.30f }, { 0.95f, 0.95f, 0.90f },
-    };
-    float top[3] = { bx, by + r, bz };
-    float bot[3] = { bx, by - r, bz };
-    float e[4][3] = {
-        { bx + r, by, bz }, { bx, by, bz + r },
-        { bx - r, by, bz }, { bx, by, bz - r }
-    };
-    for (int k = 0; k < 4; k++) {
-        int k2 = (k + 1) & 3;
-        v = emitTri(verts, v, top, cols[k], e[k], cols[k], e[k2], cols[k]);
-        v = emitTri(verts, v, bot, cols[k + 4 > 5 ? 5 : k + 4], e[k2], cols[k], e[k], cols[k]);
     }
     return v;
 }
@@ -833,7 +799,7 @@ static int addGull(SceneVertex* verts, int v,
 
 //--- Props assembly ------------------------------------------------------------------------
 
-static int buildPalms(int v)
+static int buildPalms(int v,bool bake)
 {
     static const float palms[PALM_COUNT][5] = {
         { -5.5f, 11.0f, 4.5f, 0.9f, 0.4f },
@@ -843,9 +809,42 @@ static int buildPalms(int v)
         { -6.0f, 26.0f, 4.6f, 0.8f, 0.9f },
         { 14.0f, 13.0f, 3.8f, 0.6f, 2.2f },
     };
-    for (int i=0;i<PALM_COUNT;++i)
+    for (int i=0;i<PALM_COUNT;++i) {
+        if (bake) bakeContact(palms[i][0],palms[i][1],2.35f,.22f);
         v = addPalm(g_propsVerts,v,palms[i][0],palms[i][1],
                     palms[i][2],palms[i][3],palms[i][4],i+1);
+    }
+    return v;
+}
+
+static int buildHearth(SceneVertex* verts,int v)
+{
+    float y=Scene_MeshHeight(FIRE_X,FIRE_Z);
+    for (int i=0;i<9;++i) {
+        float a=i*2*M_PI/9;
+        float x=FIRE_X+.54f*cosf(a), z=FIRE_Z+.54f*sinf(a);
+        v=addRock(verts,v,x,Scene_MeshHeight(x,z)+.055f,z,.196f,.94f,31+i);
+    }
+    // Charred logs, each tilted from the sand toward the centre.
+    const float bark[]={.24f,.105f,.045f}, cut[]={.56f,.31f,.14f};
+    for (int i=0;i<5;++i) {
+        float a=i*2*M_PI/5, x=cosf(a), z=sinf(a);
+        float end[]={FIRE_X+.47f*x,y+.12f,FIRE_Z+.47f*z};
+        float inner[]={FIRE_X-.08f*x,y+.28f,FIRE_Z-.08f*z};
+        for (int j=0;j<6;++j) {
+            float b=j*M_PI/3, c=(j+1)*M_PI/3;
+            float p[4][3];
+            for (int k=0;k<4;++k) {
+                const float* centre=k<2 ? end : inner;
+                float t=k==0 || k==3 ? b : c;
+                p[k][0]=centre[0]-.085f*z*cosf(t);
+                p[k][1]=centre[1]+.085f*sinf(t);
+                p[k][2]=centre[2]+.085f*x*cosf(t);
+            }
+            v=emitQuad(verts,v,p[0],p[1],p[2],p[3],bark);
+            v=emitTri(verts,v,end,cut,p[0],cut,p[1],cut);
+        }
+    }
     return v;
 }
 
@@ -868,6 +867,7 @@ static void buildProps(void)
         { 20.0f, 22.0f, 1.2f, 1.0f },
     };
     for (int i = 0; i < 10; i++) {
+        bakeContact(beachRocks[i][0],beachRocks[i][1],1.6f+beachRocks[i][2],.24f);
         float gy = terrainHeight(beachRocks[i][0], beachRocks[i][1]);
         v = addRock(g_propsVerts, v, beachRocks[i][0],
                     gy + beachRocks[i][2] * 0.25f, beachRocks[i][1],
@@ -888,17 +888,17 @@ static void buildProps(void)
                     seaStacks[i][2], seaStacks[i][3], 20 + i);
     }
 
+    bakeContact(FIRE_X,FIRE_Z,2,.19f);
+    v=buildHearth(g_propsVerts,v);
     //--- Palm trees ---
     palmStart = v;
-    palmEnd = v = buildPalms(v);
+    palmEnd = v = buildPalms(v,true);
 
     //--- Beach props ---
     v = addUmbrella(g_propsVerts, v, umbrellaX, umbrellaZ);
-    v = addTowel(g_propsVerts, v, 4.6f, 13.2f, 0.5f);
     v = addDriftwood(g_propsVerts, v, -9.0f, 10.5f, 0.9f);
     v = addStarfish(g_propsVerts, v, 1.8f, 11.0f, 0.3f);
     v = addStarfish(g_propsVerts, v, -2.5f, 9.5f, 1.1f);
-    v = addBeachBall(g_propsVerts, v, 5.2f, 14.2f);
 
     //--- Distant islands ---
     v = addIsland(g_propsVerts, v, -40.0f, -130.0f, 1.2f, 1);
@@ -962,6 +962,9 @@ void Scene_Init(void)
     buildTerrain();
     Sand_Init(g_terrainVerts,TERRAIN_CELLS+1);
     buildProps();
+    g_terrainVbo = linearAlloc(g_terrainVertCount * sizeof(SceneVertex));
+    memcpy(g_terrainVbo, g_terrainVerts, g_terrainVertCount * sizeof(SceneVertex));
+    GSPGPU_FlushDataCache((u32*)g_terrainVbo, g_terrainVertCount * sizeof(SceneVertex));
     buildGulls();
     updateGulls(0.0f);
 
@@ -980,22 +983,48 @@ void Scene_Init(void)
     domeMvpLoc = shaderInstanceGetUniformLocation(domeProgram.vertexShader, "skyMvp");
 }
 
+void Scene_InitCampfire(void)
+{
+    // Only rocks and the hearth precede the dynamic palms.
+    Campfire_Init(g_terrainVerts,g_terrainIndices,g_terrainIndexCount,g_propsVerts,palmStart);
+}
+
+static bool details = true;
+
+bool Scene_DetailsEnabled(void) { return details; }
+bool Scene_PuddlesEnabled(void) { return puddles; }
+
 void Scene_Update(float deltaTime)
 {
+    if (hidKeysDown() & KEY_ZR) details = !details;
     if (hidKeysDown() & KEY_DRIGHT) puddles = !puddles;
     // Update once before the shadow pass so silhouettes and reflections agree.
     static bool bent;
     if (Storm_Strength()>0 || bent) {
         bent = Storm_Strength()>0;
         palmTime += deltaTime;
-        buildPalms(palmStart);
+        buildPalms(palmStart,false);
         SceneVertex* first = (SceneVertex*)g_propsVbo+palmStart;
         size_t bytes = (palmEnd-palmStart)*sizeof(SceneVertex);
         memcpy(first,g_propsVerts+palmStart,bytes);
         GSPGPU_FlushDataCache((u32*)first,bytes);
     }
-    updateSky();
+    // The dome is camera-relative and the day lasts five minutes. Keep
+    // lightning, hour jumps and the first visible stars frame-accurate.
+    static float skyAge;
+    static bool skyReady, flashed, hadStars;
+    bool flash = Storm_Flash()>0, stars = DayCycle_Get()->stars>0;
+    skyAge += deltaTime;
+    if (skyAge >= 0.1f || !skyReady || flash || flashed || stars != hadStars ||
+        (hidKeysDown() & KEY_X)) {
+        updateSky();
+        skyReady = true;
+        skyAge = 0;
+        flashed = flash;
+        hadStars = stars;
+    }
     updateGulls(deltaTime);
+    Campfire_Update(deltaTime);
 }
 
 static void setupVertexColorState(void* vboData)
@@ -1049,6 +1078,14 @@ void Scene_Render(void)
         C3D_DrawElements(GPU_TRIANGLES, count, C3D_UNSIGNED_SHORT, g_skyIndices);
     }
 
+    const DayLight* sun=DayCycle_Get();
+    if (sun->discVisibility>0) {
+        const float* eye=Camera_GetPosition();
+        const float* d=sun->direction;
+        float glow=sun->discVisibility*(1-.82f*sun->stars);
+        FX_Glow(eye[0]+d[0]*SKY_RADIUS,eye[1]+d[1]*SKY_RADIUS,eye[2]+d[2]*SKY_RADIUS,
+                .21f*SKY_RADIUS,.52f*glow,.34f*glow,.14f*glow);
+    }
     Clouds_Draw();
     Storm_DrawBolt();
     Rain_Fog(true);
@@ -1076,13 +1113,15 @@ void Scene_Render(void)
         C3D_DepthTest(true, GPU_GREATER, GPU_WRITE_ALL);
         C3D_CullFace(GPU_CULL_NONE);
         C3D_DrawElements(GPU_TRIANGLES, g_terrainIndexCount, C3D_UNSIGNED_SHORT, g_terrainIndices);
-        if (film) {
-            if (puddles) {
-                // Only the beach strip, from sea level past the playable dunes.
-                int first = TERRAIN_CELLS/2;
-                int rows = TERRAIN_CELLS/4;
-                Sand_DrawReflections(wet,g_terrainIndices+first*TERRAIN_CELLS*6,rows*TERRAIN_CELLS*6);
-            }
+        int row = TERRAIN_CELLS*6;
+        if (film && puddles)
+            Sand_DrawReflections(wet,g_terrainIndices+(TERRAIN_CELLS/2)*row,(TERRAIN_CELLS/4)*row);
+        if (details) {
+            // Cover the sandbars and playable beach, not the entire seabed.
+            setupVertexColorState(g_terrainVbo);
+            Sand_DrawDetail(wet,g_terrainIndices+(TERRAIN_CELLS/2-4)*row,20*row);
+        }
+        if (film || details) {
             C3D_BindProgram(&g_program);
             C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER,uLoc_projection,proj);
         }
@@ -1111,6 +1150,7 @@ void Scene_Render(void)
         C3D_CullFace(GPU_CULL_NONE);
         C3D_DrawArrays(GPU_TRIANGLES, 0, g_gullVertCount);
     }
+    Campfire_Draw(false);
 }
 
 // Reflection pass: only what lives above the water plane. Terrain is skipped
@@ -1139,10 +1179,12 @@ void Scene_RenderReflection(void)
         C3D_CullFace(GPU_CULL_NONE);
         C3D_DrawArrays(GPU_TRIANGLES, 0, g_propsVertCount);
     }
+    Campfire_Draw(true);
 }
 
 void Scene_Destroy(void)
 {
+    Campfire_Destroy();
     Sand_Destroy();
     if (g_skyVerts)      { free(g_skyVerts); g_skyVerts = NULL; }
     if (g_skyIndices)    { linearFree(g_skyIndices); g_skyIndices = NULL; }

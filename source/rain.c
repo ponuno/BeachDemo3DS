@@ -30,10 +30,14 @@ static Hit hits[HITS];
 static int nextHit, nverts;
 static FXVertex* verts;
 static C3D_Tex ripple;
-static C3D_FogLut mist;
+static C3D_FogLut mist, clearFog;
+static C3D_FogLut* fogLut;
 static int fogLevel;
 static u64 previous;
 static bool raining, started, storm;
+
+bool Rain_Requested(void) { return raining; }
+bool Rain_StormRequested(void) { return storm; }
 static float dt, phase, cover, intensity, wetness, wind, clockTime;
 static u32 seed = 431175;
 static ndspWaveBuf sound[2];
@@ -119,6 +123,18 @@ void Rain_Init(void)
     C3D_TexSetFilter(&ripple,GPU_LINEAR,GPU_LINEAR);
     C3D_TexSetWrap(&ripple,GPU_REPEAT,GPU_REPEAT);
     C3D_TexFlush(&ripple);
+    // PICA200 fog corruption workaround: toggling GPU_NO_FOG/GPU_FOG between
+    // draws can randomly break depth, blending or TEV state on retail units.
+    // Keep GPU_FOG selected for the entire program and use an identity LUT
+    // for passes that do not want fog. Same-mode LUT swaps are safe.
+    float clear[256];
+    for (int i=0;i<128;++i) clear[i]=1.0f;
+    for (int i=128;i<256;++i) clear[i]=0.0f;
+    FogLut_FromArray(&clearFog,clear);
+    C3D_FogLutBind(&clearFog);
+    fogLut=&clearFog;
+    C3D_FogColor(0x00ffffff);
+    C3D_FogGasMode(GPU_FOG,GPU_PLAIN_DENSITY,false);
     initAudio();
     Storm_Init(audio);
 }
@@ -149,34 +165,42 @@ void Rain_Update(u64 ticks, bool toggle)
         ndspChnSetMix(ch,mix);
         ndspChnSetPaused(ch,intensity==0);
     }
-    int level = (int)(cover*(32+8*Storm_Strength())+0.5f);
-    if (level!=fogLevel) {
-        fogLevel = level;
-        if (level) {
-            // Reverse Z, matching Camera_Init. Cap far extinction so the
-            // islands are still legible through the rain curtain.
-            float data[256], last=0;
-            for (int i=0;i<=128;++i) {
-                float dist = FogLut_CalcZ(i/128.0f,0.1f,300.0f);
-                float visibility = 1-(level/32.0f)*0.77f*(1-expf(-dist*0.022f));
-                if (i<128) data[i]=visibility;
-                if (i) data[127+i]=visibility-last;
-                last=visibility;
-            }
-            FogLut_FromArray(&mist,data);
-            C3D_FogLutBind(&mist);
-        }
-    }
 }
 
 void Rain_Fog(bool enabled)
 {
-    if (!fogLevel) return;
-    if (enabled) {
-        const float* c = DayCycle_Get()->horizon;
-        C3D_FogColor((u32)(255*c[0])|((u32)(255*c[1])<<8)|((u32)(255*c[2])<<16));
+    if (!enabled) {
+        if (fogLut!=&clearFog) {
+            fogLut=&clearFog;
+            C3D_FogLutBind(fogLut);
+        }
+        return;
     }
-    C3D_FogGasMode(enabled ? GPU_FOG : GPU_NO_FOG,GPU_PLAIN_DENSITY,false);
+    // Clear-air haze uses the same hardware curve as rain. Build it on
+    // first use inside a frame, even when Rain_Update skips dry weather.
+    int level = 8+(int)(cover*(24+8*Storm_Strength())+.5f);
+    if (level!=fogLevel) {
+        fogLevel=level;
+        float data[256], last=0;
+        for (int i=0;i<=128;++i) {
+            float dist=FogLut_CalcZ(i/128.0f,.1f,300);
+            float nearClear=10*(1-fminf(1,(level-8)/24.0f));
+            float visibility=1-(level/32.0f)*.77f*(1-expf(-fmaxf(0,dist-nearClear)*.022f));
+            if (i<128) data[i]=visibility;
+            if (i) data[127+i]=visibility-last;
+            last=visibility;
+        }
+        FogLut_FromArray(&mist,data);
+    }
+    if (fogLut!=&mist) {
+        fogLut=&mist;
+        C3D_FogLutBind(fogLut);
+    }
+    // Update the color register directly so citro3d does not queue a
+    // mid-frame TEXENV_UPDATE_BUFFER write (same hardware erratum).
+    const float* c = DayCycle_Get()->horizon;
+    u32 color=(u32)(255*c[0])|((u32)(255*c[1])<<8)|((u32)(255*c[2])<<16);
+    GPUCMD_AddWrite(GPUREG_FOG_COLOR, color);
 }
 
 static void resetDrop(Drop* p,float cx,float cz,float top,bool scatter)

@@ -44,6 +44,7 @@
 .fvec tint
 .fvec cloudUV[2]
 .fvec breakers
+.fvec backlight
 
 ; ===== Constants =====
 .constf constants(0.0, 1.0, -1.0, 0.5)
@@ -72,6 +73,7 @@
 ; (alphaScale, alphaBase, reflDistort, dryLandMaskScale)
 .constf tweak3(0.35, 0.15, 0.095, 6.0)
 .constf rippleEpsilon(0.001, 0.0, 0.0, 0.0)
+.constf relief(1.55, 0.68, 0.44, 0.0)
 
 ; ===== Outputs =====
 .out outpos  position
@@ -457,6 +459,23 @@ degenerate:
     ; r3.y = 1 - t, so sandbars are lighter than the open sea.
     mul r4.xyz, shallowDiff, r3.y
     add r4.xyz, deepColor, r4.xyz
+
+    ; Light the slopes relative to a horizontal surface. Keep troughs deep
+    ; blue and add scattered turquoise on the high side of a moving crest.
+    dp3 r6.x, backlight, r5
+    mov r7, backlight
+    add r6.x, r6.x, -r7.y
+    mul r6.x, relief.x, r6.x
+    mul r6.x, backlight.w, r6.x
+    add r6.x, ones.x, r6.x
+    max r6.x, relief.z, r6.x
+    mul r4.xyz, r4.xyz, r6.x
+    max r6.x, zeros.x, r13.w
+    min r6.x, ones.x, r6.x
+    mul r6.x, relief.y, r6.x
+    mul r6.x, backlight.w, r6.x
+    mul r7.xyz, shallowDiff, r6.x
+    add r4.xyz, r4.xyz, r7.xyz
     mul r4.xyz, tint, r4.xyz
 
     ; Limit double sky reflection when the fragment LUT drives the RTT.
@@ -464,6 +483,17 @@ degenerate:
     add r6.x, ones.x, -r2.x
     mul r4.xyz, r4.xyz, r6.x
     mul r7.xyz, skyColor, r2.x
+    add r4.xyz, r4.xyz, r7.xyz
+
+    ; Approximate light transmitted through thin, backlit crests. Fade it
+    ; under foam, fog and shadows along with the rest of the water color.
+    dp3 r6.x, backlight, -r0
+    max r6.x, zeros.x, r6.x
+    mul r6.x, r6.x, r6.x
+    max r6.y, zeros.x, r13.w
+    mul r6.x, r6.x, r6.y
+    mul r6.x, backlight.w, r6.x
+    mul r7.xyz, shallowDiff, r6.x
     add r4.xyz, r4.xyz, r7.xyz
 
     ; shoreline foam

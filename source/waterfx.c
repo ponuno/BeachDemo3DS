@@ -16,7 +16,7 @@
 // Lightweight water foam and spray for New3DS.
 //
 // The simulation is CPU-side and bounded.  Rendering expands each particle into
-// a small triangle fan in one dynamic VBO and one draw call.  Droplets are
+// a small triangle fan. The shore shares the VBO but uses static indices. Droplets are
 // camera-facing and ballistic; foam is horizontal, irregular and follows the
 // same CPU wave height function as the character.  No render target, geometry
 // shader or per-particle draw call is required.
@@ -30,7 +30,10 @@
 #define RING_STEPS      32
 #define SHORE_STEPS     160
 #define MAX_LEAVES      28
-#define MAX_FX_VERTS    (MAX_SPRAY * SPRAY_VERTS + MAX_FOAM * FOAM_VERTS + MAX_RINGS * RING_STEPS * 12 + SHORE_STEPS * 18 + MAX_LEAVES*6)
+#define WAKE_SAMPLES    36
+#define WAKE_LIFE       1.95f
+#define SHORE_VERTS     ((SHORE_STEPS+1)*4)
+#define MAX_FX_VERTS    (MAX_SPRAY * SPRAY_VERTS + MAX_FOAM * FOAM_VERTS + MAX_RINGS * RING_STEPS * 12 + SHORE_VERTS + MAX_LEAVES*6 + WAKE_SAMPLES*2*18)
 #define FX_PI           3.14159265358979323846f
 #define FX_TWO_PI       (2.0f * FX_PI)
 #define SHORE_Z         6.0f
@@ -63,14 +66,27 @@ typedef struct {
 } Ring;
 static Ring g_rings[MAX_RINGS];
 static int g_nextRing;
+typedef struct {
+    float x,z,nx,nz,age,strength;
+    bool connected;
+} WakeSample;
+static WakeSample wake[WAKE_SAMPLES];
+static int wakeCount;
+static bool tracking;
 static C3D_Tex g_foamMask;
 static bool g_hasMask;
 static float g_shoreZ[SHORE_STEPS+1];
+// Static depth profiles at 12.5 cm intervals seaward of the contour.
+#define SHORE_SAMPLES 32
+static float shoreDepth[SHORE_STEPS+1][SHORE_SAMPLES+1];
 static float g_circle[RING_STEPS][2];
 static FXVertex*     g_vertices = NULL;
-static void*         g_vboData = NULL;
+static u16*          shoreIndices;
+static float         shoreAge;
 static int           g_vertCount = 0;
 static bool          g_ready = false;
+static FXVertex* glowMesh;
+static int glowCount;
 
 static DVLB_s*         g_dvlb = NULL;
 static shaderProgram_s g_program;
@@ -234,7 +250,7 @@ static void updateCharacterEmission(const CharacterState* state, float deltaTime
                           state->position[2] + nz*lateral,
                           nx*spread, nz*spread,
                           randomRange(0.17f, 0.32f), randomRange(0.95f, 1.85f),
-                          0.38f + 0.49f * speedT);
+                          0.29f + 0.37f * speedT);
             }
         }
     } else {
@@ -303,6 +319,65 @@ static void connectEdges(const FXVertex* previous, const FXVertex* edge, int ban
     }
 }
 
+// Sample distance rather than frames so a slow walk leaves a shorter wake.
+// Old samples retain their heading when the swimmer turns or stops.
+static void updateWake(const CharacterState* state,float dt)
+{
+    for (int i=0;i<wakeCount;++i) wake[i].age+=dt;
+    while (wakeCount && wake[wakeCount-1].age>=WAKE_LIFE) --wakeCount;
+    float vx=state->velocity[0], vz=state->velocity[2];
+    float speed=sqrtf(vx*vx+vz*vz);
+    if (!state->inWater || speed<.35f) {
+        tracking=false;
+        return;
+    }
+    float x=state->position[0], z=state->position[2];
+    float nx=-vz/speed, nz=vx/speed;
+    bool join=false;
+    if (tracking && wakeCount) {
+        float dx=x-wake[0].x, dz=z-wake[0].z;
+        float d2=dx*dx+dz*dz;
+        join=d2<1 && nx*wake[0].nx+nz*wake[0].nz>.68f;
+        if (join && d2<.22f*.22f) return;
+    }
+    float depth=fminf(1,fmaxf(0,-Scene_TerrainHeight(x,z)));
+    float strength=fminf(1,speed/3.5f)*(.45f+.55f*depth);
+    if (wakeCount<WAKE_SAMPLES) ++wakeCount;
+    memmove(wake+1,wake,(wakeCount-1)*sizeof(*wake));
+    wake[0]=(WakeSample){x,z,nx,nz,0,strength,join};
+    tracking=true;
+}
+
+static void emitWake(void)
+{
+    for (int side=-1;side<=1;side+=2) {
+        FXVertex prev[4];
+        for (int i=0;i<wakeCount;++i) {
+            const WakeSample* w=&wake[i];
+            float t=w->age/WAKE_LIFE;
+            float ripple=sinf(6*w->x+4*w->z+3*w->age);
+            float spread=.21f+w->age*(.57f+.6f*w->strength)+.045f*ripple;
+            float width=.21f+.28f*t;
+            float alpha=w->strength*(1-t*t)*(.9f+.1f*ripple);
+            static const float offset[]={-1.6f,-.5f,0,.62f};
+            static const float opacity[]={0,.59f,.93f,0};
+            FXVertex edge[4];
+            for (int k=0;k<4;++k) {
+                float dist=side*(spread+width*offset[k]);
+                float x=w->x+w->nx*dist, z=w->z+w->nz*dist;
+                float y=Water_GetHeight(x,z)+.035f;
+                float wet=fminf(1,fmaxf(0,(y-Scene_TerrainHeight(x,z))*4));
+                float ridge=k==2 ? .11f : (k==1 ? .045f : 0);
+                edge[k]=(FXVertex){{x,y+ridge*alpha*wet,z},
+                                   {k==1 ? .06f : .79f,k==1 ? .61f : .97f,k==1 ? .74f : 1,opacity[k]*alpha*wet},
+                                   {x*.58f,z*.58f+.09f*w->age}};
+            }
+            if (i && wake[i-1].connected) connectEdges(prev,edge,3);
+            memcpy(prev,edge,sizeof(edge));
+        }
+    }
+}
+
 static float shoreX(int i)
 {
     return (i - SHORE_STEPS/2) * 0.5f;
@@ -319,17 +394,25 @@ static void initShore(void)
             else high = mid;
         }
         g_shoreZ[i] = low;
+        for (int j=0;j<=SHORE_SAMPLES;++j)
+            shoreDepth[i][j] = -Scene_TerrainHeight(shoreX(i),low-j*0.125f);
+        if (i) for (int k=0;k<3;++k) {
+            int a = (i-1)*4+k;
+            u16 quad[] = {a,a+4,a+5,a,a+5,a+1};
+            memcpy(shoreIndices+(i-1)*18+k*6,quad,sizeof(quad));
+        }
     }
+    GSPGPU_FlushDataCache(shoreIndices,SHORE_STEPS*18*sizeof(u16));
+    shoreAge = 1;
 }
 
 static void emitShore(void)
 {
-    FXVertex previous[4];
     float gale = Storm_Gust();
     const float drift = fmodf(g_time*0.055f, 1);
     for (int i = 0; i <= SHORE_STEPS; ++i) {
         float x = shoreX(i);
-        float wave = Water_GetHeight(x, g_shoreZ[i]);
+        float wave = Water_GetHeightAtDepth(x,g_shoreZ[i],shoreDepth[i][0]);
         float wash = sinf(1.7f*g_time + 0.65f*x + sinf(1.27f*x));
         float fringe = sinf(2.8f*x - g_time);
         float front = g_shoreZ[i] + 2.4f*wave - 0.08f + 0.12f*wash;
@@ -337,15 +420,21 @@ static void emitShore(void)
         float strength = fminf(1, 0.8f + 0.16f*wash + wave);
         static const float fraction[] = {-0.14f, 0.14f, 0.44f, 1.0f};
         static const float alpha[] = {0, 1, 0.66f, 0};
-        FXVertex edge[4];
+        FXVertex* edge = g_vertices + i*4;
         for (int k = 0; k < 4; ++k) {
             float z = front - width*fraction[k];
-            float y = Water_GetHeight(x,z) + 0.036f;
+            float s = (g_shoreZ[i]-z)*8;
+            float depth = 0; // Land uses the shader's minimum attenuation.
+            if (s >= SHORE_SAMPLES) depth = -Scene_TerrainHeight(x,z);
+            else if (s > 0) {
+                int j = (int)s;
+                float a = shoreDepth[i][j];
+                depth = a+(s-j)*(shoreDepth[i][j+1]-a);
+            }
+            float y = Water_GetHeightAtDepth(x,z,depth) + 0.036f;
             edge[k] = (FXVertex){{x,y,z}, {0.92f,0.99f,1,alpha[k]*strength},
                                  {x*0.48f+drift, z*0.78f+wash*0.12f}};
         }
-        if (i) connectEdges(previous, edge, 3);
-        memcpy(previous, edge, sizeof(edge));
     }
 }
 
@@ -452,6 +541,56 @@ static void emitFoam(const FoamParticle* p)
     }
 }
 
+// A single immutable radial mesh shared by the sky, fire and lightning.
+// The view-space transform keeps the halo round in both camera passes.
+static void initGlow(void)
+{
+    enum { SEGMENTS=16 };
+    static const float radius[]={0,.22f,.53f,1};
+    static const float weight[]={1,.64f,.18f,0};
+    static const int corners[]={0,2,1,1,2,3};
+    glowMesh=linearAlloc(SEGMENTS*15*sizeof(FXVertex));
+    if (!glowMesh) return;
+    glowCount=0;
+    for (int i=0;i<SEGMENTS;++i) {
+        for (int ring=0;ring<3;++ring) {
+            for (int k=ring ? 0 : 3;k<6;++k) {
+                int j=ring+(corners[k]>>1);
+                float a=(i+(corners[k]&1))*FX_TWO_PI/SEGMENTS;
+                float w=weight[j];
+                glowMesh[glowCount++]=(FXVertex){{radius[j]*cosf(a),radius[j]*sinf(a),0},
+                                                {w,w,w,1},{0,0}};
+            }
+        }
+    }
+    GSPGPU_FlushDataCache(glowMesh,glowCount*sizeof(FXVertex));
+}
+
+void FX_Glow(float x,float y,float z,float radius,float red,float green,float blue)
+{
+    if (!glowMesh) return;
+    C3D_FVec p=Mtx_MultiplyFVec4(Camera_GetViewMatrix(),FVec4_New(x,y,z,1));
+    if (p.z>=-.1f || fabsf(p.x)>radius-p.z || fabsf(p.y)>radius-.55f*p.z) return;
+    C3D_Mtx billboard;
+    Mtx_Identity(&billboard);
+    billboard.r[0].x=billboard.r[1].y=radius;
+    billboard.r[0].w=p.x;
+    billboard.r[1].w=p.y;
+    billboard.r[2].w=p.z;
+    FX_Bind(glowMesh);
+    C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER,uLoc_view,&billboard);
+    C3D_TexEnv* e=C3D_GetTexEnv(0);
+    C3D_TexEnvColor(e,0xff000000u|((u32)(255*blue)<<16)|((u32)(255*green)<<8)|(u32)(255*red));
+    C3D_TexEnvSrc(e,C3D_Both,GPU_PRIMARY_COLOR,GPU_CONSTANT,0);
+    C3D_TexEnvFunc(e,C3D_Both,GPU_MODULATE);
+    C3D_CullFace(GPU_CULL_NONE);
+    C3D_DepthTest(true,GPU_GREATER,GPU_WRITE_COLOR);
+    C3D_AlphaBlend(GPU_BLEND_ADD,GPU_BLEND_ADD,GPU_ONE,GPU_ONE,GPU_ZERO,GPU_ONE);
+    C3D_DrawArrays(GPU_TRIANGLES,0,glowCount);
+    C3D_AlphaBlend(GPU_BLEND_ADD,GPU_BLEND_ADD,GPU_ONE,GPU_ZERO,GPU_ONE,GPU_ZERO);
+    C3D_DepthTest(true,GPU_GREATER,GPU_WRITE_ALL);
+}
+
 bool WaterFX_Init(void)
 {
     g_ready = false;
@@ -463,6 +602,10 @@ bool WaterFX_Init(void)
     memset(g_foam, 0, sizeof(g_foam));
     memset(g_rings, 0, sizeof(g_rings));
     g_nextRing = 0;
+    wakeCount=0;
+    tracking=false;
+    shoreIndices = linearAlloc(SHORE_STEPS*18*sizeof(u16));
+    if (!shoreIndices) return false;
     initShore();
     g_hasMask = initFoamMask();
     for (int i = 0; i < RING_STEPS; ++i) {
@@ -470,10 +613,8 @@ bool WaterFX_Init(void)
         g_circle[i][1] = sinf(i * FX_TWO_PI / RING_STEPS);
     }
 
-    g_vertices = (FXVertex*)malloc(MAX_FX_VERTS * sizeof(FXVertex));
+    g_vertices = linearAlloc(MAX_FX_VERTS * sizeof(FXVertex));
     if (!g_vertices) return false;
-    g_vboData = linearAlloc(MAX_FX_VERTS * sizeof(FXVertex));
-    if (!g_vboData) return false;
 
     g_dvlb = DVLB_ParseFile((u32*)fx_shbin, (u32)fx_shbin_size);
     if (!g_dvlb) return false;
@@ -483,6 +624,7 @@ bool WaterFX_Init(void)
     uLoc_projection = shaderInstanceGetUniformLocation(g_program.vertexShader, "projection");
     uLoc_view = shaderInstanceGetUniformLocation(g_program.vertexShader, "view");
 
+    initGlow();
     g_ready = true;
     return true;
 }
@@ -555,11 +697,13 @@ void WaterFX_Update(float deltaTime)
 {
     if (!g_ready) return;
     g_time += deltaTime;
+    shoreAge += deltaTime;
 
     const CharacterState* state = Water_GetCharacterState();
     updateLeaves(deltaTime);
     emitBreakers(state,deltaTime);
     updateCharacterEmission(state, deltaTime);
+    updateWake(state,deltaTime);
 
     for (int i = 0; i < MAX_SPRAY; i++) {
         SprayParticle* p = &g_spray[i];
@@ -619,8 +763,15 @@ void WaterFX_Render(void)
     if (rightLen > 0.0001f) for (int c = 0; c < 3; c++) right[c] /= rightLen;
     if (upLen > 0.0001f) for (int c = 0; c < 3; c++) up[c] /= upLen;
 
-    g_vertCount = 0;
-    emitShore();
+    // Keep the ribbon in the VBO prefix; particles can change independently.
+    int dirty = SHORE_VERTS;
+    if (shoreAge >= 0.032f) {
+        emitShore();
+        shoreAge = 0;
+        dirty = 0;
+    }
+    g_vertCount = SHORE_VERTS;
+    emitWake();
     emitLeaves();
     for (int i = 0; i < MAX_RINGS; ++i)
         emitRing(&g_rings[i]);
@@ -630,12 +781,10 @@ void WaterFX_Render(void)
     for (int i = 0; i < MAX_SPRAY; i++)
         if (g_spray[i].active) emitSpray(&g_spray[i], right, up);
 
-    if (g_vertCount == 0) return;
+    if (g_vertCount > dirty)
+        GSPGPU_FlushDataCache(g_vertices+dirty, (g_vertCount-dirty)*sizeof(FXVertex));
 
-    memcpy(g_vboData, g_vertices, g_vertCount * sizeof(FXVertex));
-    GSPGPU_FlushDataCache((u32*)g_vboData, g_vertCount * sizeof(FXVertex));
-
-    FX_Bind(g_vboData);
+    FX_Bind(g_vertices);
     C3D_TexEnv* env0 = C3D_GetTexEnv(0);
     C3D_TexEnvSrc(env0, C3D_Both, GPU_PRIMARY_COLOR, 0, 0);
     C3D_TexEnvFunc(env0, C3D_Both, GPU_REPLACE);
@@ -652,7 +801,9 @@ void WaterFX_Render(void)
     C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD,
                    GPU_SRC_ALPHA, GPU_ONE_MINUS_SRC_ALPHA,
                    GPU_SRC_ALPHA, GPU_ONE_MINUS_SRC_ALPHA);
-    C3D_DrawArrays(GPU_TRIANGLES, 0, g_vertCount);
+    C3D_DrawElements(GPU_TRIANGLES, SHORE_STEPS*18, C3D_UNSIGNED_SHORT, shoreIndices);
+    if (g_vertCount > SHORE_VERTS)
+        C3D_DrawArrays(GPU_TRIANGLES, SHORE_VERTS, g_vertCount-SHORE_VERTS);
 
     C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD,
                    GPU_ONE, GPU_ZERO, GPU_ONE, GPU_ZERO);
@@ -687,10 +838,11 @@ void FX_BindScreen(FXVertex* vertices)
 
 void WaterFX_Destroy(void)
 {
+    if (glowMesh) { linearFree(glowMesh); glowMesh=NULL; }
     if (g_hasMask) { C3D_TexDelete(&g_foamMask); g_hasMask = false; }
     g_ready = false;
-    if (g_vertices) { free(g_vertices); g_vertices = NULL; }
-    if (g_vboData) { linearFree(g_vboData); g_vboData = NULL; }
+    if (g_vertices) { linearFree(g_vertices); g_vertices = NULL; }
+    if (shoreIndices) { linearFree(shoreIndices); shoreIndices = NULL; }
     if (g_program.vertexShader || g_program.geometryShader) shaderProgramFree(&g_program);
     if (g_dvlb) { DVLB_Free(g_dvlb); g_dvlb = NULL; }
 }

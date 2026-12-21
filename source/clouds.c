@@ -43,6 +43,9 @@ static int count, strength = -1;
 static float windX,windZ;
 static bool enabled, gas;
 
+bool Clouds_Enabled(void) { return enabled; }
+bool Clouds_UsingGas(void) { return gas; }
+
 static float clamp01(float a) { return fminf(1,fmaxf(0,a)); }
 
 static float randomUnit(void)
@@ -143,11 +146,17 @@ static void buildOpacity(void)
         const Puff* p = &field[i];
         // Integrate a soft column of extinction per lobe, wrapping all edges.
         float x = p->x*MAP/SPAN, z = p->z*MAP/SPAN, r = p->r*MAP/SPAN;
-        for (int j=floorf(z-r);j<=z+r;++j) for (int k=floorf(x-r);k<=x+r;++k) {
-            float dx = k+0.5f-x, dz = j+0.5f-z;
-            float a = clamp01(1-(dx*dx+dz*dz)/(r*r));
-            int idx = tiled(k&(MAP-1),j&(MAP-1),MAP);
-            opacity[idx] += (u8)((255-opacity[idx])*a*a*p->alpha);
+        float invR2 = 1/(r*r);
+        int left = floorf(x-r);
+        for (int j=floorf(z-r);j<=z+r;++j) {
+            float dz = j+0.5f-z;
+            for (int k=left;k<=x+r;++k) {
+                float dx = k+0.5f-x;
+                float a = 1-(dx*dx+dz*dz)*invR2;
+                if (a<=0) continue;
+                int idx = tiled(k&(MAP-1),j&(MAP-1),MAP);
+                opacity[idx] += (u8)((255-opacity[idx])*a*a*p->alpha);
+            }
         }
     }
 
@@ -246,7 +255,9 @@ static void gather(const float* eye,const C3D_Mtx* view)
         float x = remainderf(p.x+windX-eye[0],SPAN);
         float z = remainderf(p.z+windZ-eye[2],SPAN);
         float dy = p.y-eye[1];
-        for (int j=-2;j<=2;++j) for (int k=-2;k<=2;++k) {
+        // remainderf centers the nearest copy. The next ring starts at
+        // 1.5*SPAN = 264, beyond the 254-unit visibility radius.
+        for (int j=-1;j<=1;++j) for (int k=-1;k<=1;++k) {
             float dx = x+j*SPAN, dz = z+k*SPAN;
             float dist2 = dx*dx+dz*dz;
             if (dist2>=254*254) continue;
@@ -275,10 +286,14 @@ static void emit(int index,const C3D_Mtx* view)
     float haze = (0.38f+0.28f*cover)*clamp01((visible[index].depth-65)/155);
     static const int corners[] = {0,1,2,2,1,3};
     for (int j=0;j<6;++j) {
+        FXVertex* out = vertices+index*6+j;
+        if (j==3 || j==4) {
+            *out = vertices[index*6+5-j];
+            continue;
+        }
         int u = corners[j]&1, v = corners[j]>>1;
         float x = 2*u-1, y = 2*v-1;
         float shade = clamp01(0.50f+p.tone+0.39f*y+0.26f*(x*side+y*high)*light->discVisibility);
-        FXVertex* out = vertices+index*6+j;
         out->pos[0] = p.x+p.r*(x*right.x+y*up.x*p.aspect);
         out->pos[1] = p.y+p.r*y*up.y*p.aspect;
         out->pos[2] = p.z+p.r*(x*right.z+y*up.z*p.aspect);
@@ -308,13 +323,16 @@ void Clouds_Update(float dt)
     if (!enabled) return;
     evolve(dt,Rain_Cover());
     shadowTimer -= dt;
-    if (shadowTimer<=0) {
+    int amount = (int)(89*DayCycle_Get()->shadowStrength+0.5f);
+    if ((!Shadow_IsEnabled() && !(hidKeysDown()&KEY_Y)) || !amount) {
+        strength = 0;
+        shadowTimer = 0;
+    } else if (shadowTimer<=0) {
         buildOpacity();
         strength = -1;
         shadowTimer = 0.25f;
     }
-    int amount = (int)(89*DayCycle_Get()->shadowStrength+0.5f);
-    if (amount!=strength) {
+    if (strength && amount!=strength) {
         strength = amount;
         u8* dst = transmission.data;
         for (int i=0;i<MAP*MAP;++i)
@@ -366,7 +384,7 @@ void Clouds_Accumulate(void)
     C3D_GasBeginAcc();
     C3D_GasDeltaZ(1.0f);
     C3D_DrawArrays(GPU_TRIANGLES,0,count*6);
-    C3D_FogGasMode(GPU_NO_FOG,GPU_PLAIN_DENSITY,false);
+    C3D_FogGasMode(GPU_FOG,GPU_PLAIN_DENSITY,false);
     C3D_FragOpMode(GPU_FRAGOPMODE_GL);
     C3D_FrameSplit(GX_CMDLIST_FLUSH|GX_CMDLIST_UPDATE_GAS_ACC);
 }
@@ -409,7 +427,7 @@ void Clouds_Draw(void)
     else bindPuffs();
     C3D_AlphaBlend(GPU_BLEND_ADD,GPU_BLEND_ADD,GPU_SRC_ALPHA,GPU_ONE_MINUS_SRC_ALPHA,GPU_ZERO,GPU_ONE);
     C3D_DrawArrays(GPU_TRIANGLES,0,gas ? 6 : count*6);
-    if (gas) C3D_FogGasMode(GPU_NO_FOG,GPU_PLAIN_DENSITY,false);
+    if (gas) C3D_FogGasMode(GPU_FOG,GPU_PLAIN_DENSITY,false);
     C3D_AlphaBlend(GPU_BLEND_ADD,GPU_BLEND_ADD,GPU_ONE,GPU_ZERO,GPU_ONE,GPU_ZERO);
     C3D_DepthTest(true,GPU_GREATER,GPU_WRITE_ALL);
 }

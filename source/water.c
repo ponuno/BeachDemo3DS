@@ -6,6 +6,7 @@
 #include <math.h>
 
 #include "water.h"
+#include "surface_noise.h"
 #include "camera.h"
 #include "scene.h"
 #include "shadow.h"
@@ -32,6 +33,8 @@
 #define WATER_GRID_CELLS  96
 #define TILE_CELLS        8
 #define TILE_INDICES      (TILE_CELLS * TILE_CELLS * 6)
+#define TILES_PER_SIDE    (WATER_GRID_CELLS / TILE_CELLS)
+static float tileFloor[TILES_PER_SIDE*TILES_PER_SIDE];
 #define WATER_EXTENT      220.0f
 #define WATER_LEVEL       0.0f
 
@@ -39,9 +42,9 @@
 
 // One geometric impulse; overlapping wakes are drawn in WaterFX.
 #define RIPPLE_AMPLITUDE  0.21f
-#define RIPPLE_FREQUENCY  2.85f
+#define RIPPLE_FREQUENCY  2.55f
 #define RIPPLE_SPEED      6.5f
-#define RIPPLE_DECAY      0.48f
+#define RIPPLE_DECAY      0.29f
 #define MIN_RIPPLE_DIST_SQ 0.001f
 
 typedef struct {
@@ -73,6 +76,7 @@ static float          g_time = 0.0f;
 static float          detailTime;
 static float          swell = 1;
 static int            uLoc_breakers;
+static int            uLoc_backlight;
 static CharacterState g_charState;
 static WaterRipple    g_ripple;
 static float          g_wakeX, g_wakeZ, g_wakeStrength;
@@ -81,8 +85,10 @@ static float          g_wakeX, g_wakeZ, g_wakeStrength;
 static C3D_LightEnv  g_lightEnv;
 static C3D_Light     g_sunLight;
 static C3D_LightLut  g_lutPhong;
+static C3D_LightLut  g_lutSheen;
 static C3D_LightLut  g_lutFresnel;
 static bool opticalWater = true;
+bool Water_OpticalEnabled(void) { return opticalWater; }
 static C3D_Tex g_detail;
 static bool g_detailReady;
 static int uLoc_detailUV;
@@ -126,16 +132,16 @@ static void initWaves(void)
     // Wave 1: Medium wave, different direction
     g_waves[1].direction[0] = 0.6f;
     g_waves[1].direction[1] = -0.8f;
-    g_waves[1].amplitude    = 0.25f;
-    g_waves[1].frequency    = 2.0f * (float)M_PI / 18.0f;
+    g_waves[1].amplitude    = 0.31f;
+    g_waves[1].frequency    = 2.0f * (float)M_PI / 13.5f;
     g_waves[1].speed        = 1.8f;
     g_waves[1].phase        = 1.7f;
 
     // Wave 2: Smaller chop
     g_waves[2].direction[0] = -0.3f;
     g_waves[2].direction[1] = 0.95f;
-    g_waves[2].amplitude    = 0.12f;
-    g_waves[2].frequency    = 2.0f * (float)M_PI / 6.8f;
+    g_waves[2].amplitude    = 0.19f;
+    g_waves[2].frequency    = 2.0f * (float)M_PI / 5.8f;
     g_waves[2].speed        = -1.65f; // travel toward the beach
     g_waves[2].phase        = 4.2f;
 
@@ -151,12 +157,14 @@ static void initWaves(void)
 }
 
 //--- Mesh generation ------------------------------------------------------------
-// Concentrate the same vertex budget around the shallows (~0.41 unit cells).
+// Reserve more of the grid for swimming. Fine spacing through the surf,
+// then a gradual transition to larger cells beyond the playable area.
 
 static float gradeCoord(int i)
 {
     float u = -1.0f + 2.0f * (float)i / (float)WATER_GRID_CELLS;
-    return (0.09f + 0.91f * u * u * fabsf(u)) * u * WATER_EXTENT;
+    float u2=u*u, u4=u2*u2;
+    return (.102f + .055f*u2 + .843f*u4*u4*u4)*u*WATER_EXTENT;
 }
 
 static void buildWaterMesh(void)
@@ -199,6 +207,10 @@ static void buildWaterMesh(void)
             int i1 = i0 + 1;
             int i2 = i0 + vertsPerRow;
             int i3 = i2 + 1;
+            // Match the shader's 2x shoreline sink at all four corners.
+            float depth = fminf(fminf(g_vertices[i0].depth,g_vertices[i1].depth),
+                                fminf(g_vertices[i2].depth,g_vertices[i3].depth));
+            tileFloor[tile] = fminf(tileFloor[tile],2*depth);
 
             g_indices[idx++] = i0;
             g_indices[idx++] = i2;
@@ -211,14 +223,39 @@ static void buildWaterMesh(void)
     }
 }
 
-static void drawShadowTiles(void)
+// Reject a tile only when its entire displaced box is outside one clip
+// plane. The tilted projection already includes the screen rotation.
+static bool visibleTile(const C3D_FVec planes[4], float x0,float z0,float x1,float z1,float floor)
 {
+    float pad = 0.65f*swell + 0.15f;
+    float height = 1.1f*swell + 0.8f;
+    for (int i=0;i<4;++i) {
+        C3D_FVec p = planes[i];
+        float x = p.x>0 ? x1+pad : x0-pad;
+        float y = p.y>0 ? height : floor-height;
+        float z = p.z>0 ? z1+pad : z0-pad;
+        if (p.x*x+p.y*y+p.z*z+p.w < 0) return false;
+    }
+    return true;
+}
+
+static void drawTiles(bool shadow)
+{
+    C3D_Mtx clip;
+    Mtx_Multiply(&clip,Camera_GetProjMatrix(),Camera_GetViewMatrix());
+    C3D_FVec planes[4];
+    for (int i=0;i<2;++i) {
+        planes[2*i] = FVec4_Add(clip.r[3],clip.r[i]);
+        planes[2*i+1] = FVec4_Subtract(clip.r[3],clip.r[i]);
+    }
     int start = 0, offset = 0;
     for (int z = 0; z < WATER_GRID_CELLS; z += TILE_CELLS) {
         float z0 = gradeCoord(z), z1 = gradeCoord(z + TILE_CELLS);
-        if (z0 > 6.0f) break; // dry beach
+        if (shadow && z0 > 6.0f) break; // dry beach
         for (int x = 0; x < WATER_GRID_CELLS; x += TILE_CELLS) {
-            if (!Shadow_CoversWater(gradeCoord(x), z0, gradeCoord(x+TILE_CELLS), z1)) {
+            float x0 = gradeCoord(x), x1 = gradeCoord(x+TILE_CELLS);
+            if (!visibleTile(planes,x0,z0,x1,z1,tileFloor[offset/TILE_INDICES]) ||
+                (shadow && !Shadow_CoversWater(x0,z0,x1,z1))) {
                 if (offset > start)
                     C3D_DrawElements(GPU_TRIANGLES, offset-start, C3D_UNSIGNED_SHORT, g_indices+start);
                 start = offset + TILE_INDICES;
@@ -233,7 +270,7 @@ static void drawShadowTiles(void)
 //--- Fragment lighting setup ----------------------------------------------------
 // One directional sun light. Material has zero ambient/diffuse so the fragment
 // PRIMARY color stays black (unused); all lighting comes from the SECONDARY
-// color = specular0 * D0_LUT(N·H) — a per-pixel Blinn-Phong sun glitter.
+// color combines sharp D0 glitter with a wide D1 reflection lobe.
 
 // Low three bits of each coordinate interleave within a PICA 8x8 tile.
 static unsigned spread3(unsigned n)
@@ -266,9 +303,14 @@ static bool initDetail(void)
             float b = sinf(7*u - 5*v + bend);
             float c = sinf(3*u + 19*v + 3*bend + b);
             float d = sinf(13*u - 16*v + 2*a);
-            u32 r = 128 + 6*a + 9*b + 4*d;
-            u32 g = 128 + 12*a - 6*b + 7*c - 4*d;
-            u32 l = 128 + 6*a - 4*b + 5*c + 3*d;
+            // Alternating smooth patches and short, wind-combed ripples.
+            // All frequencies are periodic, including the roughness envelope.
+            float rough = .93f+.27f*sinf(u-2*v+b)+.16f*sinf(3*u+v);
+            float fine = sinf(8*u+31*v+2*bend+1.6f*c);
+            float cross = sinf(23*u-11*v+1.8f*a+b);
+            u32 r = 128 + 6*a + rough*(9*b+4*d+5*cross+2*fine);
+            u32 g = 128 + 12*a + rough*(-6*b+7*c-4*d+6*fine-2*cross);
+            u32 l = 128 + 5*a - 4*b + rough*(6*c+3*d+4*fine+3*cross);
             unsigned tile = (y/8 * (N/8) + x/8) * 64;
             pixels[tile + spread3(x) + 2*spread3(y)] =
                 (r << 24) | (g << 16) | (255u << 8) | l;
@@ -290,21 +332,22 @@ static void initFragmentLighting(void)
     static const C3D_Material material = {
         { 0.0f, 0.0f, 0.0f },   // ambient
         { 0.0f, 0.0f, 0.0f },   // diffuse
-        { 1.0f, 1.0f, 1.0f },   // specular0 (× light specular0)
-        { 0.0f, 0.0f, 0.0f },   // specular1
+        { 0.88f, 0.88f, 0.88f }, // specular0
+        { 0.18f, 0.18f, 0.18f }, // specular1
         { 0.0f, 0.0f, 0.0f },   // emission
     };
     C3D_LightEnvMaterial(&g_lightEnv, &material);
 
     // A tighter highlight avoids a large saturated white blob on the water.
-    LightLut_Phong(&g_lutPhong, 220.0f);
+    LightLut_Phong(&g_lutPhong, 284.0f);
+    LightLut_Phong(&g_lutSheen, 32.0f);
     g_detailReady = initDetail();
     if (g_detailReady) {
         C3D_LightEnvBumpSel(&g_lightEnv, 1);
-        C3D_LightEnvBumpMode(&g_lightEnv, GPU_BUMP_AS_BUMP);
         C3D_LightEnvBumpNormalZ(&g_lightEnv, true);
     }
     C3D_LightEnvLut(&g_lightEnv, GPU_LUT_D0, GPU_LUTINPUT_NH, false, &g_lutPhong);
+    C3D_LightEnvLut(&g_lightEnv, GPU_LUT_D1, GPU_LUTINPUT_NH, false, &g_lutSheen);
     LightLut_FromFunc(&g_lutFresnel, waterReflectance, 0, false);
     C3D_LightEnvLut(&g_lightEnv, GPU_LUT_FR, GPU_LUTINPUT_NV, false, &g_lutFresnel);
     C3D_LightEnvFresnel(&g_lightEnv, GPU_SEC_ALPHA_FRESNEL);
@@ -312,7 +355,6 @@ static void initFragmentLighting(void)
     C3D_LightInit(&g_sunLight, &g_lightEnv);
     C3D_LightAmbient(&g_sunLight, 0.0f, 0.0f, 0.0f);
     C3D_LightDiffuse(&g_sunLight, 0.0f, 0.0f, 0.0f);
-    C3D_LightSpecular1(&g_sunLight, 0.0f, 0.0f, 0.0f);
 
     // Fragment lighting is only for the water draw.  Leaving it bound while
     // the pos+color sky shader draws terrain/character gives those passes
@@ -346,7 +388,7 @@ static void setupWaterTexEnv(void)
         C3D_TexEnvFunc(env1, C3D_RGB, GPU_INTERPOLATE);
         C3D_TexEnvSrc(env1, C3D_Alpha, GPU_PREVIOUS, 0, 0);
         C3D_TexEnvFunc(env1, C3D_Alpha, GPU_REPLACE);
-        // ZL comparison: constant 1/3 reflection.
+        // Optical-water comparison: constant 1/3 reflection.
         C3D_TexEnvColor(env1, 0x55555555);
 
         C3D_TexEnv* env2 = C3D_GetTexEnv(2);
@@ -444,6 +486,7 @@ bool Water_Init(void)
     uLoc_waveParams = shaderInstanceGetUniformLocation(g_waterProgram.vertexShader, "waveParams");
     uLoc_waveState  = shaderInstanceGetUniformLocation(g_waterProgram.vertexShader, "waveState");
     uLoc_breakers = shaderInstanceGetUniformLocation(g_waterProgram.vertexShader,"breakers");
+    uLoc_backlight = shaderInstanceGetUniformLocation(g_waterProgram.vertexShader,"backlight");
     uLoc_timeConst  = shaderInstanceGetUniformLocation(g_waterProgram.vertexShader, "timeConst");
     uLoc_cameraPos  = shaderInstanceGetUniformLocation(g_waterProgram.vertexShader, "cameraPos");
     uLoc_charData   = shaderInstanceGetUniformLocation(g_waterProgram.vertexShader, "charData");
@@ -488,9 +531,13 @@ static void spawnRipple(float x, float z, float strength, float life)
     g_ripple.active = true;
 }
 
+void Water_ToggleOptical(void)
+{
+    opticalWater = !opticalWater;
+}
+
 void Water_Update(float deltaTime)
 {
-    if (hidKeysDown() & KEY_ZL) opticalWater = !opticalWater;
     // Integrate speed rather than rescaling elapsed time: no phase jump when
     // the storm starts or stops. Both the CPU and GPU use this same swell.
     float gale = Storm_Gust();
@@ -518,14 +565,16 @@ void Water_Update(float deltaTime)
     }
     float target = 0;
     if (g_charState.inWater && speed > 0.12f) {
-        g_wakeX = 0.88f * vx / speed;
-        g_wakeZ = 0.88f * vz / speed;
+        g_wakeX = 0.71f * vx / speed;
+        g_wakeZ = 0.71f * vz / speed;
         g_ripple.x = g_charState.position[0];
         g_ripple.z = g_charState.position[2];
-        target = fminf(speed / 3.5f, 1.0f);
+        float depth = -Scene_TerrainHeight(g_ripple.x,g_ripple.z);
+        float immersion = fminf(1,fmaxf(0,depth));
+        target = fminf(speed / 3.5f, 1.0f)*(.84f+.46f*immersion);
     }
     g_ripple.age = 0;
-    g_wakeStrength += (target - g_wakeStrength) * fminf(1, deltaTime * 9);
+    g_wakeStrength += (target - g_wakeStrength) * fminf(1, deltaTime * (target>0 ? 9 : 4));
     if (g_wakeStrength < 0.001f) g_wakeStrength = 0;
 }
 
@@ -549,7 +598,11 @@ static float waveSin(float phase)
 // CPU-side wave height, matching the vertex shader (including depth attenuation).
 float Water_GetHeight(float x, float z)
 {
-    float depth = WATER_LEVEL - Scene_TerrainHeight(x, z);
+    return Water_GetHeightAtDepth(x,z,WATER_LEVEL - Scene_TerrainHeight(x,z));
+}
+
+float Water_GetHeightAtDepth(float x, float z, float depth)
+{
     float att = depth * 0.25f + 0.10f;
     if (att < 0.10f) att = 0.10f;
 
@@ -632,8 +685,10 @@ void Water_Render(void)
     C3D_FVUnifSet(GPU_VERTEX_SHADER, uLoc_charData,
         g_ripple.x, g_ripple.z,
         rippleStrength(), g_ripple.age);
+    // Keep the playable area on the positive side of ProcTex's absolute
+    // coordinates. Its noise repeats after 16 tiles at integer frequencies.
     C3D_FVUnifSet(GPU_VERTEX_SHADER, uLoc_detailUV, 0.14f, 0.14f,
-                  fmodf(detailTime * 0.031f, 1.0f), -fmodf(detailTime * 0.084f, 1.0f));
+                  6+fmodf(detailTime*.031f,16), 22-fmodf(detailTime*.084f,16));
 
     C3D_FVUnifSet(GPU_VERTEX_SHADER, uLoc_rippleData,
         RIPPLE_AMPLITUDE, RIPPLE_FREQUENCY, RIPPLE_SPEED, RIPPLE_DECAY);
@@ -646,7 +701,10 @@ void Water_Render(void)
         light->tint[0], light->tint[1], light->tint[2],
         opticalWater && g_reflTexReady ? 0.18f : 1);
     C3D_LightSpecular0(&g_sunLight, light->specular[0], light->specular[1], light->specular[2]);
+    C3D_LightSpecular1(&g_sunLight, light->specular[0], light->specular[1], light->specular[2]);
     const float* dir = light->direction;
+    C3D_FVUnifSet(GPU_VERTEX_SHADER,uLoc_backlight,dir[0],dir[1],dir[2],
+                  Scene_DetailsEnabled() ? light->shadowStrength : 0);
     C3D_FVec sunWorld = FVec4_New(dir[0], dir[1], dir[2], 0.0f);
     C3D_FVec sunView = Mtx_MultiplyFVec4(view, sunWorld);
     C3D_LightPosition(&g_sunLight, &sunView);
@@ -668,6 +726,7 @@ void Water_Render(void)
     }
 
     Clouds_Receive(uLoc_cloud, 4);
+    SurfaceNoise_BindWater(detailTime);
     // --- Render state ---
     C3D_CullFace(GPU_CULL_NONE);
     C3D_DepthTest(true, GPU_GREATER, GPU_WRITE_ALL);
@@ -678,13 +737,17 @@ void Water_Render(void)
                    GPU_SRC_ALPHA, GPU_ONE_MINUS_SRC_ALPHA);
 
     // --- Draw ---
+    // Reapply the environment after the character's positional light.
+    C3D_LightEnvBumpMode(&g_lightEnv,g_detailReady ? GPU_BUMP_AS_BUMP : GPU_BUMP_NOT_USED);
     C3D_LightEnvBind(&g_lightEnv);
-    C3D_DrawElements(GPU_TRIANGLES, g_indexCount, C3D_UNSIGNED_SHORT, g_indices);
+    drawTiles(false);
+    SurfaceNoise_End();
+    C3D_TexEnvInit(C3D_GetTexEnv(5));
     C3D_LightEnvBind(NULL);
     Rain_Fog(false); // Shadow pass multiplies visibility, not radiance.
     if (Shadow_BeginWater(uLoc_reflectProjView)) {
         C3D_FVUnifSet(GPU_VERTEX_SHADER, uLoc_timeConst, g_time, 1, 0.5f, 1);
-        drawShadowTiles();
+        drawTiles(true);
         C3D_DepthTest(true, GPU_GREATER, GPU_WRITE_ALL);
     }
 

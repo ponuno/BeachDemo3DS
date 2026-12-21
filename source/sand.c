@@ -2,12 +2,14 @@
 #include <citro3d.h>
 #include <math.h>
 #include "sand.h"
+#include "surface_noise.h"
 #include "camera.h"
 #include "clouds.h"
 #include "daycycle.h"
 #include "shadow.h"
 #include "rain.h"
 #include "sand_shbin.h"
+#include "shore_shbin.h"
 
 #define SIZE 128
 #define PATCH_SCALE 0.085f
@@ -23,6 +25,10 @@ static int projection, view, eye, light, damp, lightUV, cloudUV;
 static bool ready;
 static float puddleWet, gridScale;
 static int gridSide;
+static DVLB_s* shoreBinary;
+static shaderProgram_s shoreProgram;
+static int shoreProj, shoreView, driftLoc, strengthLoc, scaleLoc;
+static C3D_Tex detail;
 
 static float clamp01(float x) { return fminf(1,fmaxf(0,x)); }
 
@@ -61,7 +67,7 @@ static void buildMask(void)
                    + 0.14f*noise(i,j,8)+0.07f*noise(i,j,4);
         float t = clamp01((pool-0.36f)*3.9f);
         float grain = sample(i,j);
-        float gloss = (0.09f+0.91f*t*t*(3-2*t))*(0.78f+0.22f*grain);
+        float gloss = (0.14f+0.86f*t*t*(3-2*t))*(0.86f+0.14f*grain);
         // Offset the fine octaves to avoid aligning their extrema. A narrow
         // transition creates a waterline instead of a soft patch of fog.
         float fine = noise((i+23)%SIZE,(j+51)%SIZE,4);
@@ -83,8 +89,88 @@ static void buildMask(void)
     C3D_TexFlush(&mask);
 }
 
+// Distance between the two closest jittered cell centres gives a seamless
+// network of light ridges. Warp it before sampling to soften straight edges.
+static float caustic(int x,int y)
+{
+    float u = x*(8.0f/SIZE)+0.65f*noise(x,y,16);
+    float v = y*(8.0f/SIZE)+0.65f*noise(y,x,16);
+    float first=10, second=10;
+    for (int j=(int)v-1;j<=(int)v+1;++j)
+        for (int i=(int)u-1;i<=(int)u+1;++i) {
+            float dx = u-i-0.15f-0.7f*sample(i&7,j&7);
+            float dy = v-j-0.15f-0.7f*sample((i&7)+8,j&7);
+            float d = dx*dx+dy*dy;
+            if (d<first) { second=first; first=d; }
+            else if (d<second) second=d;
+        }
+    float edge = clamp01(1-5*(sqrtf(second)-sqrtf(first)));
+    return edge*edge;
+}
+
+static void initDetail(void)
+{
+    shoreBinary = DVLB_ParseFile((u32*)shore_shbin,shore_shbin_size);
+    if (!shoreBinary) return;
+    shaderProgramInit(&shoreProgram);
+    if (shaderProgramSetVsh(&shoreProgram,&shoreBinary->DVLE[0])!=0) return;
+    shaderInstance_s* vs = shoreProgram.vertexShader;
+    shoreProj = shaderInstanceGetUniformLocation(vs,"projection");
+    shoreView = shaderInstanceGetUniformLocation(vs,"view");
+    driftLoc = shaderInstanceGetUniformLocation(vs,"drift");
+    strengthLoc = shaderInstanceGetUniformLocation(vs,"strength");
+    scaleLoc = shaderInstanceGetUniformLocation(vs,"scale");
+    if (!C3D_TexInitMipmap(&detail,SIZE,SIZE,GPU_RGBA8)) return;
+    u32* data = detail.data;
+    for (int y=0;y<SIZE;++y) for (int x=0;x<SIZE;++x) {
+        float grain = 0.75f*sample(x,y)+0.25f*noise(x,y,4);
+        data[maskIndex(x,y)] = (u32)(255*caustic(x,y))*0x01010100u | (u32)(255*grain);
+    }
+    C3D_TexGenerateMipmap(&detail,GPU_TEXFACE_2D);
+    C3D_TexSetWrap(&detail,GPU_REPEAT,GPU_REPEAT);
+    C3D_TexSetFilter(&detail,GPU_LINEAR,GPU_LINEAR);
+    C3D_TexSetFilterMipmap(&detail,GPU_LINEAR);
+    C3D_TexFlush(&detail);
+}
+
+void Sand_DrawDetail(float wet,u16* indices,int count)
+{
+    if (!detail.data) return;
+    const DayLight* sun = DayCycle_Get();
+    float power = sun->shadowStrength*sun->direction[1];
+    float t = (svcGetSystemTick()%(100ULL*SYSCLOCK_ARM11))/(float)SYSCLOCK_ARM11;
+    C3D_BindProgram(&shoreProgram);
+    C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER,shoreProj,Camera_GetProjMatrix());
+    C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER,shoreView,Camera_GetViewMatrix());
+    C3D_FVUnifSet(GPU_VERTEX_SHADER,driftLoc,0.03f*t,0.05f*t,-0.04f*t,0.02f*t);
+    C3D_FVUnifSet(GPU_VERTEX_SHADER,scaleLoc,0.42f,0.19f,0.28f,2);
+    C3D_FVUnifSet(GPU_VERTEX_SHADER,strengthLoc,0.24f*power,0.38f*power,0.42f*power,0.19f-0.13f*wet);
+    for (int i=0;i<3;++i) C3D_TexBind(i,&detail);
+    // Double modulation preserves the underlying shadows. Grey is neutral.
+    C3D_TexEnv* e = C3D_GetTexEnv(0);
+    C3D_TexEnvColor(e,0xff808080);
+    bool ridges=SurfaceNoise_BindSand();
+    C3D_TexEnvSrc(e,C3D_RGB,GPU_TEXTURE0,ridges ? GPU_TEXTURE3 : GPU_CONSTANT,GPU_PRIMARY_COLOR);
+    C3D_TexEnvOpRgb(e,GPU_TEVOP_RGB_SRC_ALPHA,GPU_TEVOP_RGB_SRC_COLOR,GPU_TEVOP_RGB_SRC_ALPHA);
+    C3D_TexEnvFunc(e,C3D_RGB,GPU_INTERPOLATE);
+    for (int i=1;i<=2;++i) {
+        e = C3D_GetTexEnv(i);
+        C3D_TexEnvSrc(e,C3D_RGB,i==1 ? GPU_TEXTURE1 : GPU_TEXTURE2,GPU_PRIMARY_COLOR,GPU_PREVIOUS);
+        C3D_TexEnvFunc(e,C3D_RGB,GPU_MULTIPLY_ADD);
+    }
+    Rain_Fog(false);
+    C3D_DepthTest(true,GPU_EQUAL,GPU_WRITE_COLOR);
+    C3D_AlphaBlend(GPU_BLEND_ADD,GPU_BLEND_ADD,GPU_DST_COLOR,GPU_SRC_COLOR,GPU_ZERO,GPU_ONE);
+    C3D_DrawElements(GPU_TRIANGLES,count,C3D_UNSIGNED_SHORT,indices);
+    SurfaceNoise_End();
+    C3D_AlphaBlend(GPU_BLEND_ADD,GPU_BLEND_ADD,GPU_ONE,GPU_ZERO,GPU_ONE,GPU_ZERO);
+    C3D_DepthTest(true,GPU_GREATER,GPU_WRITE_ALL);
+    Rain_Fog(true);
+}
+
 void Sand_Init(const SceneVertex* terrain,int side)
 {
+    initDetail();
     binary = DVLB_ParseFile((u32*)sand_shbin,sand_shbin_size);
     if (!binary) return;
     shaderProgramInit(&program);
@@ -139,7 +225,7 @@ bool Sand_Bind(float wet,bool puddles)
     C3D_FVUnifSet(GPU_VERTEX_SHADER,eye,cam[0],cam[1],cam[2],PATCH_SCALE);
     C3D_FVUnifSet(GPU_VERTEX_SHADER,light,dir[0],dir[1],dir[2],0.87f*sun->shadowStrength);
     if (puddles)
-        C3D_FVUnifSet(GPU_VERTEX_SHADER,damp,0.36f*wet,0.41f*wet,0.43f*wet,sqrtf(wet));
+        C3D_FVUnifSet(GPU_VERTEX_SHADER,damp,0.47f*wet,0.53f*wet,0.56f*wet,fminf(1.0f,sqrtf(wet)*1.22f));
     else
         C3D_FVUnifSet(GPU_VERTEX_SHADER,damp,0.38f*wet,0.34f*wet,0.27f*wet,sqrtf(wet));
     bool shadows = Shadow_Receive(lightUV);
@@ -244,6 +330,7 @@ void Sand_DrawReflections(float wet,u16* indices,int count)
     for (int i=0;i<6;++i) C3D_TexEnvInit(C3D_GetTexEnv(i));
     C3D_TexEnv* e = C3D_GetTexEnv(0);
     C3D_TexEnvSrc(e,C3D_RGB,GPU_TEXTURE0,0,0);
+    C3D_TexEnvScale(e,C3D_RGB,GPU_TEVSCALE_2);
     C3D_TexEnvSrc(e,C3D_Alpha,GPU_PRIMARY_COLOR,GPU_TEXTURE1,0);
     C3D_TexEnvOpAlpha(e,GPU_TEVOP_A_SRC_ALPHA,GPU_TEVOP_A_SRC_G,0);
     C3D_TexEnvFunc(e,C3D_Alpha,GPU_MODULATE);
@@ -251,7 +338,8 @@ void Sand_DrawReflections(float wet,u16* indices,int count)
     C3D_TexEnvSrc(e,C3D_Alpha,GPU_PREVIOUS,GPU_TEXTURE0,0);
     C3D_TexEnvFunc(e,C3D_Alpha,GPU_MODULATE);
     e = C3D_GetTexEnv(2);
-    C3D_TexEnvColor(e,(u32)(235*(wet-0.20f)/0.80f)<<24);
+    float reach = fminf(1.0f,fmaxf(0.0f,(wet-0.17f)/0.38f));
+    C3D_TexEnvColor(e,(u32)(255*reach)<<24);
     C3D_TexEnvSrc(e,C3D_Alpha,GPU_PREVIOUS,GPU_CONSTANT,0);
     C3D_TexEnvFunc(e,C3D_Alpha,GPU_MODULATE);
     Rain_Fog(false); // The reflected models already contain distance fog.
@@ -265,6 +353,9 @@ void Sand_DrawReflections(float wet,u16* indices,int count)
 
 void Sand_Destroy(void)
 {
+    if (detail.data) C3D_TexDelete(&detail);
+    if (shoreProgram.vertexShader) shaderProgramFree(&shoreProgram);
+    if (shoreBinary) DVLB_Free(shoreBinary);
     if (ready) C3D_TexDelete(&mask);
     if (surface) linearFree(surface);
     if (program.vertexShader) shaderProgramFree(&program);

@@ -13,6 +13,7 @@
 #define WIND 3
 
 typedef struct { float x,y,z; } Point;
+static Point flashCentre;
 static FXVertex* bolt;
 static int count;
 static float strength, gust, phase, flash, direction[3];
@@ -137,6 +138,7 @@ static void strike(void)
         path[i]=(Point){x-dz*offset,t*height,z+dx*offset};
         if (i) segment(path[i-1],path[i],-dz,dx,distance*0.00165f);
     }
+    flashCentre=path[STEPS/2];
     for (int i=0;i<FORKS;++i) {
         Point a=path[11+i*4+(int)(3*randomUnit())];
         float slope = (i&1 ? -1 : 1)*(0.55f+randomUnit());
@@ -186,6 +188,8 @@ void Storm_Update(float dt,bool requested)
 void Storm_DrawBolt(void)
 {
     if (!count || flash<=0) return;
+    FX_Glow(flashCentre.x,flashCentre.y,flashCentre.z,distance*.25f,
+            .26f*flash,.39f*flash,.68f*flash);
     FX_Bind(bolt);
     C3D_TexEnv* e = C3D_GetTexEnv(0);
     C3D_TexEnvSrc(e,C3D_RGB,GPU_PRIMARY_COLOR,0,0);

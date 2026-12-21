@@ -23,9 +23,12 @@ bool  Water_Init(void);
 void  Water_Update(float deltaTime);
 void  Water_Render(void);
 void  Water_SetReflectionSource(C3D_RenderTarget* target);
+void  Water_ToggleOptical(void);
+bool  Water_OpticalEnabled(void);
 void  Water_Destroy(void);
 void  Water_SetCharacterState(const CharacterState* state);
 const CharacterState* Water_GetCharacterState(void);
 float Water_GetHeight(float x, float z);
+float Water_GetHeightAtDepth(float x, float z, float depth);
 
 #endif // WATER_H

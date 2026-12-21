@@ -9,7 +9,10 @@ typedef struct {
 } SceneVertex;
 
 void Scene_Init(void);
+void Scene_InitCampfire(void);
 void Scene_Update(float deltaTime);
+bool Scene_DetailsEnabled(void);
+bool Scene_PuddlesEnabled(void);
 void Scene_Render(void);
 void Scene_RenderCasters(void);
 void Scene_RenderReflection(void);
