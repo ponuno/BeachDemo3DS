@@ -17,9 +17,66 @@
 #include "rain.h"
 #include "sand.h"
 #include "storm.h"
+#include "fx.h"
 
 #define DISPLAY_WIDTH   400
 #define DISPLAY_HEIGHT  240
+
+// One background and five 3x5 glyphs, batched into a single draw.
+static FXVertex* fpsVerts;
+static int fpsCount;
+
+static void fpsRect(int x, int y, int w, int h, bool ink)
+{
+    static const int corners[] = {0,1,2,2,1,3};
+    float c = ink ? 1.0f : 0.0f;
+    for (int i = 0; i < 6; ++i) {
+        int px = x + (corners[i] & 1)*w;
+        int py = y + (corners[i] >> 1)*h;
+        // The top framebuffer is rotated 90 degrees.
+        fpsVerts[fpsCount++] = (FXVertex){
+            {1-2.0f*py/DISPLAY_HEIGHT, 1-2.0f*px/DISPLAY_WIDTH, -0.5f},
+            {c,c,c,ink ? 1.0f : 0.6f}, {0,0}
+        };
+    }
+}
+
+static void drawFps(u64 ticks, u32 frame)
+{
+    static u64 start;
+    static u32 first;
+    if (!fpsVerts) return;
+    if (!frame) start = ticks;
+    u64 elapsed = ticks-start;
+    if (elapsed >= SYSCLOCK_ARM11/2) {
+        unsigned fps = ((u64)(frame-first)*SYSCLOCK_ARM11 + elapsed/2)/elapsed;
+        if (fps > 99) fps = 99;
+        start = ticks;
+        first = frame;
+        // Each octal digit represents one row, top to bottom.
+        static const u16 digits[] = {075557,026227,071747,071717,055711,
+                                     074717,074757,071111,075757,075717};
+        u16 text[] = {fps >= 10 ? digits[fps/10] : 0, digits[fps%10],
+                      074644,075744,074717}; // FPS
+        fpsCount = 0;
+        fpsRect(5,5,50,16,false);
+        for (int i=0; i<5; ++i)
+            for (int bit=0; bit<15; ++bit)
+                if (text[i] & (1u << (14-bit)))
+                    fpsRect(9+8*i+(i>=2 ? 4 : 0)+2*(bit%3),8+2*(bit/3),2,2,true);
+        GSPGPU_FlushDataCache(fpsVerts,fpsCount*sizeof(*fpsVerts));
+    }
+    if (!fpsCount) return;
+    FX_BindScreen(fpsVerts);
+    C3D_TexEnvSrc(C3D_GetTexEnv(0),C3D_Both,GPU_PRIMARY_COLOR,0,0);
+    C3D_LightEnvBind(NULL);
+    C3D_CullFace(GPU_CULL_NONE);
+    C3D_DepthTest(false,GPU_ALWAYS,GPU_WRITE_COLOR);
+    C3D_AlphaBlend(GPU_BLEND_ADD,GPU_BLEND_ADD,GPU_SRC_ALPHA,GPU_ONE_MINUS_SRC_ALPHA,GPU_ZERO,GPU_ONE);
+    C3D_DrawArrays(GPU_TRIANGLES,0,fpsCount);
+    C3D_AlphaBlend(GPU_BLEND_ADD,GPU_BLEND_ADD,GPU_ONE,GPU_ZERO,GPU_ONE,GPU_ZERO);
+    C3D_DepthTest(true,GPU_GREATER,GPU_WRITE_ALL);
+}
 
 #define DISPLAY_TRANSFER_FLAGS \
     (GX_TRANSFER_FLIP_VERT(0) | GX_TRANSFER_OUT_TILED(0) | GX_TRANSFER_RAW_COPY(0) | \
@@ -90,6 +147,7 @@ int main(int argc, char** argv)
     Shadow_Init();
     if (fxReady) Clouds_Init();
     if (fxReady) Rain_Init();
+    if (fxReady) fpsVerts = linearAlloc((1+5*15)*6*sizeof(*fpsVerts));
 
     if (g_reflTarget)
         Water_SetReflectionSource(g_reflTarget);
@@ -145,6 +203,7 @@ int main(int argc, char** argv)
         Rain_Fog(false);
         WaterFX_Render();
         Rain_Render();
+        drawFps(ticks,frameCount);
 
         //--- Reflection pass for the next frame ---
         if (g_reflTarget) {
@@ -184,6 +243,7 @@ int main(int argc, char** argv)
     if (g_reflTarget) C3D_RenderTargetDelete(g_reflTarget);
     C3D_RenderTargetDelete(g_target);
     C3D_Fini();
+    if (fpsVerts) linearFree(fpsVerts);
     gfxExit();
     return 0;
 }

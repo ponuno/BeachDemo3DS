@@ -8,10 +8,6 @@
 .fvec projection[4]
 .fvec view[4]
 
-.constf constants(0.0, 1.0, -1.0, 0.5)
-.alias  zeros   constants.xxxx
-.alias  ones    constants.yyyy
-
 .out outpos position
 .out outclr color
 .out outuv texcoord0.st
@@ -20,13 +16,10 @@
 .alias incol v1
 
 .proc main
-    mov r0.xyz, inpos
-    mov r0.w, ones.x
-
-    dp4 r1.x, view[0], r0
-    dp4 r1.y, view[1], r0
-    dp4 r1.z, view[2], r0
-    dp4 r1.w, view[3], r0
+    dp4 r1.x, view[0], inpos
+    dp4 r1.y, view[1], inpos
+    dp4 r1.z, view[2], inpos
+    dp4 r1.w, view[3], inpos
 
     dp4 outpos.x, projection[0], r1
     dp4 outpos.y, projection[1], r1
@@ -35,6 +28,7 @@
 
     ; v1 is RGBA, unlike the opaque pos+RGB sky/character shader.
     mov outclr, incol
-    mov outuv.xy, v2
+    ; Write the whole output register even though only ST is mapped.
+    mov outuv, v2
     end
 .end

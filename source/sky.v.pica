@@ -20,11 +20,6 @@
 .fvec lightUV[4]
 .fvec cloudUV[2]
 
-; Constants
-.constf constants(0.0, 1.0, -1.0, 0.5)
-.alias  zeros   constants.xxxx
-.alias  ones    constants.yyyy
-
 ; Outputs
 .out outpos position
 .out outclr color
@@ -37,9 +32,7 @@
 .alias inclr v1
 
 .proc main
-    ; Force w = 1.0 for position
-    mov r0.xyz, inpos
-    mov r0.w,   ones
+    mov r0, inpos
 
     ; r1 = view * position
     dp4 r1.x, view[0], r0
@@ -54,14 +47,15 @@
     dp4 outpos.w, projection[3], r1
 
     ; Pass through vertex color
-    mov outclr.xyz, inclr
-    mov outclr.w,   ones
+    mov outclr, inclr
 
     dp4 outuv.x, lightUV[0], r0
     dp4 outuv.y, lightUV[1], r0
     dp4 outuv.z, lightUV[2], r0
+    mov outuv.w, r0.w
     dp4 cloud.x, cloudUV[0], r0
     dp4 cloud.y, cloudUV[1], r0
+    mov cloud.zw, r0
 
     end
 .end

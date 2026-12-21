@@ -331,6 +331,7 @@
     mov r11.w, ones.x
     mul r6.xy, detailUV, r11.xz
     add detail.xy, detailUV.zw, r6
+    mov detail.zw, zeros
 
     ; Sink water below terrain where depth < 0 (beach):
     ; y += min(depth, 0) * sinkScale  → hidden by depth buffer
@@ -341,6 +342,8 @@
     add r11.y, r11.y, r8.y
     dp4 cloud.x, cloudUV[0], r11
     dp4 cloud.y, cloudUV[1], r11
+    mov cloud.zw, zeros
+    mov outruv.w, ones
 
 ; ============================================================
 ; WORLD NORMAL: N = normalize(-dH/dx, 1, -dH/dz)

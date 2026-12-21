@@ -84,6 +84,11 @@ static int uLoc_projection = -1;
 static int uLoc_view = -1;
 
 #include "sky_shbin.h"
+#include "dome_shbin.h"
+
+static DVLB_s* domeBinary;
+static shaderProgram_s domeProgram;
+static int domeMvpLoc;
 
 //--- Small helpers ---------------------------------------------------------------
 
@@ -968,6 +973,11 @@ void Scene_Init(void)
     uLoc_view = shaderInstanceGetUniformLocation(g_program.vertexShader, "view");
     uLoc_lightUV = shaderInstanceGetUniformLocation(g_program.vertexShader, "lightUV");
     uLoc_cloud = shaderInstanceGetUniformLocation(g_program.vertexShader, "cloudUV");
+
+    domeBinary = DVLB_ParseFile((u32*)dome_shbin, dome_shbin_size);
+    shaderProgramInit(&domeProgram);
+    shaderProgramSetVsh(&domeProgram, &domeBinary->DVLE[0]);
+    domeMvpLoc = shaderInstanceGetUniformLocation(domeProgram.vertexShader, "skyMvp");
 }
 
 void Scene_Update(float deltaTime)
@@ -1019,16 +1029,18 @@ void Scene_RenderCasters(void)
 void Scene_Render(void)
 {
     C3D_LightEnvBind(NULL);
-    C3D_BindProgram(&g_program);
+    C3D_BindProgram(&domeProgram);
+    // citro3d dereferences the texture for units 1 and 2 even when unbinding.
+    C3D_TexBind(0, NULL);
 
     const C3D_Mtx* proj = Camera_GetProjMatrix();
     const C3D_Mtx* view = Camera_GetViewMatrix();
 
-    C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, uLoc_projection, proj);
-
     //--- Sky dome: rotation-only view (sky is centered on camera) ---
     {
-        C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, uLoc_view, Camera_GetSkyViewMatrix());
+        C3D_Mtx mvp;
+        Mtx_Multiply(&mvp, proj, Camera_GetSkyViewMatrix());
+        C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, domeMvpLoc, &mvp);
         setupVertexColorState(g_skyVbo);
 
         C3D_DepthTest(true, GPU_ALWAYS, GPU_WRITE_COLOR);
@@ -1144,5 +1156,7 @@ void Scene_Destroy(void)
     if (g_gullVbo)       { linearFree(g_gullVbo); g_gullVbo = NULL; }
 
     shaderProgramFree(&g_program);
+    shaderProgramFree(&domeProgram);
+    DVLB_Free(domeBinary);
     if (g_dvlb) { DVLB_Free(g_dvlb); g_dvlb = NULL; }
 }

@@ -1,342 +1,78 @@
-# WaterDemo — Sunny Beach / Water Effects (New3DS)
+# WaterDemo — Interactive Beach for New Nintendo 3DS
 
-3D-демо для Nintendo 3DS (New3DS): солнечный пляж, анимированный стикмен,
-океан с волнами Gerstner, планарные отражения и интерактивные эффекты воды.
+WaterDemo is a real-time graphics demo for the New Nintendo 3DS. Walk from the dunes into the surf, jump into a wave, or bring in a tropical storm. The same beach changes with the time of day, the weather, and the paths you take through sand and water.
 
-**Текущий статус:** кандидат **попиксельный Френель**. Чистая сборка и структура SHBIN
-проверены, но визуальная приёмка ещё не выполнена. Экспериментальный шейдер на
-478 инструкций откатан после подтверждённых визуальных артефактов. Подробный
-статус находится в [PROGRESS.md](PROGRESS.md).
+![WaterDemo in Azahar: the character stands between two palms on a sunny beach, facing the ocean and distant islands.](beach.png)
 
-## Сборка (WSL)
+*Top screen captured in Azahar at 400 × 240. The FPS reading is from the emulator.*
 
-```bash
-export DEVKITPRO="$HOME/dkp-root/opt/devkitpro"
+## Run the demo
+
+- **New Nintendo 3DS:** Copy `WaterDemo.3dsx` to `sdmc:/3ds/WaterDemo/WaterDemo.3dsx` and launch it from the Homebrew Launcher.
+- **Azahar:** Open `WaterDemo.3dsx` directly. Map the Circle Pad and C-Stick separately so you can move and look around independently. Leave the default cloud renderer enabled.
+
+The top-left counter shows the average frame rate over roughly half a second. Press **START** to exit.
+
+## Scene features
+
+| Feature | What to look for |
+|---|---|
+| Beach and islands | Dunes slope into shallow sandbars. Palms, rocks, driftwood, starfish, a striped umbrella, and a beach towel line the shore. Gulls fly overhead. |
+| Animated character | The character turns toward the direction of travel, follows the terrain, and rises and falls with the waves in deeper water. |
+| Footprints | Walking leaves alternating prints. Landing on sand leaves a pair. Prints fade over time, and the surf washes them away near the waterline. |
+| Ocean surface | Three overlapping Gerstner waves flatten in shallow water. Depth affects color and transparency, while the viewing angle changes how much of the scene the water reflects. |
+| Foam and spray | Moving through water leaves a foamy wake. Landing sends out expanding rings and airborne droplets. A separate band of foam follows the shoreline. |
+| Reflections and shadows | The water reflects the character, beach objects, and lightning. Moving shadows from the character, gulls, palms, and clouds cross the sand and waves. |
+| Day and night | The demo starts at 10:00. A full day takes five real minutes. Warm evening light gives way to moonlight and stars, and shadows change direction at twilight. |
+| Clouds | Procedural cloud groups drift, change shape, and cast soft shadows. You can generate a different sky without changing the time or weather. |
+| Rain and puddles | Rain brings mist and softer light. Drops splash on the beach, sea, and umbrella. Puddles reflect nearby objects and ripple under raindrops. The sand stays wet after the sky clears. |
+| Tropical storms | Gusts bend palms, scatter leaves, and drive the rain sideways. Waves grow taller and develop whitecaps. Forked lightning briefly changes the direction of the shadows. |
+| Weather audio | When NDSP is available, the demo generates stereo rain, wind, and thunder. Thunder follows the flash with a delay based on the strike distance. |
+
+## Controls
+
+| Input | Action |
+|---|---|
+| Circle Pad | Move along the world's axes. Rotating the camera does not change movement direction. |
+| C-Stick | Orbit the character and tilt the camera. |
+| L / R | Zoom in / out. |
+| A | Jump. |
+| X | Advance the lighting clock by one hour without skipping the wave animation. |
+| Y | Toggle dynamic shadows, including cloud shadows. |
+| B | Show or hide clouds and their shadows. |
+| D-Pad Up | Toggle rain. During a storm, switch to ordinary rain. |
+| D-Pad Left | Start a storm or return to the previous weather. |
+| D-Pad Down | Generate a new cloud layout. |
+| D-Pad Right | Switch between puddles and a softer wet-sand effect. |
+| ZL | Compare angle-dependent water reflections with a fixed reflection blend. |
+| SELECT | Switch between standard clouds and the experimental PICA200 Gas renderer on hardware. |
+| START | Exit. |
+
+## Three things to try
+
+1. **Follow the waterline.** Hold **L** to zoom in and tilt the camera down. Walk along the wet sand, then jump into the shallows with **A**. Look back to see where footprints give way to foam and ripples.
+2. **Compare reflections.** Lower the camera until you are looking across the waves toward the palms. Press **ZL**, then tilt the camera down and compare again. The default reflection becomes stronger at shallow viewing angles.
+3. **Watch a storm pass.** Face the ocean and press **D-Pad Left**. Give the wind a few seconds to build. After a lightning strike, press **D-Pad Left** again. While the beach is still wet, press **D-Pad Right** to compare the two wet-sand modes.
+
+## Rendering notes
+
+WaterDemo uses **C**, **libctru**, and **citro3d** with PICA200 vertex shaders. The scene uses three main rendering stages:
+
+1. **Shadows:** A 512 × 512 shadow map follows the character. Clouds use a separate 128 × 128 map that tracks how much light reaches the ground.
+2. **Main view:** The renderer draws the sky, beach, character, and ocean, then overlays spray, rain, and the FPS counter. The ocean uses a 96 × 96 grid of cells, with more detail near the shallows. The character and foam sample the wave height on the CPU.
+3. **Reflection:** A mirrored camera renders into a 128 × 256 target for the next frame. A clip plane excludes geometry below sea level. The water and puddles share this image, so reflections can lag by one frame and appear offset on slopes. The sky color is calculated separately, and particles are omitted from this pass.
+
+## Build from source
+
+Use a devkitPro environment with devkitARM, libctru, citro3d, `picasso`, `3dsxtool`, and GNU Make. From the repository root, with `DEVKITPRO` set to your installation directory:
+
+```sh
 export DEVKITARM="$DEVKITPRO/devkitARM"
 export PATH="$DEVKITPRO/tools/bin:$DEVKITARM/bin:$PATH"
-
-cd /mnt/c/WaterDemo
 make clean
-make          # результат: WaterDemo.3dsx
+make
 ```
 
-Запуск: через Homebrew Launcher на New3DS или в Azahar.
+The build produces `WaterDemo.3dsx` in the repository root. Start with [`source/main.c`](source/main.c) for the frame loop, [`source/water.c`](source/water.c) for the ocean renderer, and [`source/water.v.pica`](source/water.v.pica) for wave displacement and shading.
 
-Из Git Bash на Windows доступен автоматический сценарий:
-
-```bash
-wsl bash -c 'bash /mnt/c/WaterDemo/_auto_wd.sh'
-```
-
-Он собирает проект и вызывает `capture_wd.ps1`. Если любой Azahar уже запущен,
-захват пропускается; посторонний процесс сценарий не закрывает.
-
-## Управление
-
-| Кнопка | Действие |
-|--------|----------|
-| Circle Pad | Движение стикмена; он поворачивается в сторону движения |
-| A | Прыжок; при приземлении в воду — круговая волна и всплеск |
-| X | Перевести часы на один игровой час вперёд за нажатие |
-| Y | Включить или выключить тени (по умолчанию включены) |
-| B | Показать или скрыть облака вместе с их тенями |
-| ↑ на крестовине | Включить или выключить дождь с плавной сменой погоды |
-| ← на крестовине | Включить шторм или вернуться к предыдущей погоде |
-| ZL | Сравнить новую оптику воды с прежним смешиванием отражения |
-| ↓ на крестовине | Сгенерировать новое расположение и форму облаков |
-| → на крестовине | Сравнить лужи с прежней мягкой маской мокрого песка |
-| SELECT | Только для проверки на New3DS: переключить обычные облака / PICA200 Gas |
-| C-stick (правый нуб) | Орбита и наклон камеры |
-| L / R | Зум камеры (ближе / дальше) |
-| START | Выход |
-
-При движении в воде за персонажем тянется пенный след. При остановке
-возмущение затухает. Кольца появляются только при приземлении в воду.
-
-На песке шаги оставляют чередующиеся отпечатки, приземление — пару следов.
-До 32 следов сохраняются примерно 7 секунд симуляции, у воды их смывает прибой.
-Для проверки подойдите ближе камерой (L), наклоните её вниз и нажмите X.
-Рельеф стопы задан процедурно. Освещение учитывает нормали, затемнение
-углублений и упрощённый блик GGX с меньшей шероховатостью на мокром песке.
-Каждый кадр обновляется четверть атласа, при нажатии X — все активные следы.
-
-## Что в сцене
-
-- **Небо:** градиентный купол, солнце и процедурные облака.
-- **Пляж:** рельефная сетка, склон в океан, подводные отмели, влажный песок
-  у кромки воды и дюны.
-- **Пропсы:** камни, пальмы, удалённые острова, зонт, полотенце, коряги,
-  морские звёзды и другие элементы берега; отдельно анимируются чайки.
-- **Стикмен:** процедурный скелет, анимация ходьбы и idle, CPU-skinning и один
-  динамический VBO.
-- **Океан:** неравномерная сетка 96×96, три волны Gerstner, зависящее от
-  глубины затухание, береговое погружение поверхности, цвет по глубине, эффект
-  Френеля, туман и аппаратный блик Blinn–Phong.
-
-## Тропический шторм
-
-Повернитесь к океану и нажмите ←. Первый разряд появится примерно через
-3,7 секунды, следующие — с интервалами 5,2–11,8 секунды. Повторное ←
-возвращает предыдущую погоду, ↑ во время шторма переводит его в обычный дождь.
-За 4,2 секунды шторм набирает полную силу и примерно за 5,3 секунды стихает.
-
-Разветвлённый разряд над океаном рисуется в основном кадре и отражении.
-Вспышка временно задаёт направление света и карты теней. При доступном NDSP
-слышны ветер и гром с задержкой 1,3–2,3 секунды и панорамой по направлению
-разряда. Порывы раскачивают шесть пальм, срывают листья, ускоряют облака,
-меняют наклон дождя и подхватывают брызги. Амплитуда волн достигает 2,45×
-от обычной, на гребнях образуются белые барашки. Геометрия пальм обновляется
-до карты теней и используется во всех трёх проходах.
-
-## Дождь
-
-При нажатии ↑ облака уплотняются, свет становится рассеянным и появляется
-дождевая дымка PICA200 Fog. Ливень набирает силу за 3,45 секунды. Повторное
-нажатие разворачивает переход с текущего состояния. Песок высыхает дольше,
-чем проясняется небо. B отдельно управляет видимостью облачных частиц.
-
-Вокруг камеры движутся до 896 капель. Ветер меняет их наклон, столкновения
-с сеткой пляжа, волнами и куполом зонта создают до 96 одновременных
-всплесков. Мелкая рябь от капель независима от круговой волны при прыжке.
-Капли и всплески рисуются одним вызовом. При доступном NDSP воспроизводится
-процедурный стереошум дождя с громкостью по интенсивности осадков.
-
-## Мокрый песок
-
-При ненулевой влажности `sand.v.pica` использует нормали сетки и оценку
-удержания влаги по уклону и кривизне. Блик зависит от положения камеры
-и солнца или луны. Под скользящим углом усиливается отражение цвета неба.
-При влажности выше 20% поверх пляжной полосы накладываются отражения
-персонажа и объектов из буфера океана предыдущего кадра. Это приближение:
-плоскость отражения на уровне моря, поэтому на склонах возможны смещения.
-Альфа буфера отделяет модели от фона. Повторный проход с равной глубиной
-затрагивает четверть сетки рельефа и не требует отдельной камеры или буфера.
-
-Блок 1 читает бесшовную маску 128×128 в мировых координатах между
-картой теней (0) и облачными тенями (2). Стадии TEV смешивают блик
-и цвет песка в основном проходе рельефа. При высыхании тонкие участки
-плёнки исчезают первыми. Капли проверяют ту же маску и оставляют мелкую
-рябь в лужах. Когда песок высох, используется обычный шейдер.
-Для сравнения включите дождь на ↑, через 6 секунд нажмите → и поверните
-камеру. После окончания дождя проверьте блики при прямом освещении.
-
-## Облака
-
-Каждый запуск создаёт новое поле из 13 групп облаков: высоких кучевых,
-вытянутых и небольших рваных. Четыре шумовые маски генерируются при запуске.
-Группы дрейфуют, меняют форму и постепенно заменяются через 48–102 секунды
-симуляции. ↓ сразу меняет поле, сохраняя время суток и погоду. Форма карты
-теней обновляется четыре раза в секунду симуляции, сдвиг ветром — каждый кадр.
-По умолчанию рисуются отсортированные полупрозрачные частицы с подсветкой.
-В исследованных исходниках Azahar режим Gas не реализован ни в OpenGL,
-ни в Vulkan, поэтому в эмуляторе оставляйте режим по умолчанию.
-
-SELECT на консоли включает экспериментальный двухпроходный вариант:
-`GPU_FRAGOPMODE_GAS_ACC` накапливает плотность в буфере 128×256,
-`GPU_GAS` использует её с цветовой таблицей, зависящей от времени суток.
-Этот путь требует проверки на железе. В обоих режимах мягкие тени —
-отдельная проекция общей карты пропускания света 128×128 на средней
-высоте облаков. Текстурный блок 2 затеняет ландшафт, модели и волны.
-
-## Смена дня и ночи
-
-Старт в **10:00**. Полный цикл длится **5 минут**, один час — **12,5 секунды**.
-Часы работают от `svcGetSystemTick()` независимо от FPS. X меняет только
-освещение, не перематывая движение персонажа и симуляцию волн.
-
-Восход в 06:00, закат в 18:00. Солнце и луна движутся по небосводу,
-ночью проявляются звёзды. Направление бликов и теней задаёт один источник.
-В сумерках тени затухают, затем появляются с другой стороны. При отключении
-теней кнопкой Y смена освещения продолжается.
-
-## Динамические тени
-
-Карта 512×512 строится со стороны солнца или луны из геометрии персонажа,
-чаек и пропсов. Область 32×32 в плоскости света следует за персонажем с
-привязкой к текселям. Вне карты динамических теней нет.
-
-`GPU_FRAGOPMODE_SHADOW` записывает глубину и интенсивность в RGBA8;
-`GPU_TEX_SHADOW_2D` выполняет сравнение глубины. Для рельефа и моделей
-две стадии TEV смешивают исходный цвет с его затемнённой версией по
-видимости из карты теней. На воде тени накладываются
-после отражения при равной глубине: обе операции требуют текстурного блока 0.
-Повторно рисуются только участки сетки в области карты. При нехватке VRAM
-для карты демо продолжает работать без теней.
-
-## Вода и эффекты в текущем кандидате
-
-### Основной водный проход
-
-- Три суммируемые волны Gerstner используют параболическую аппроксимацию `sin`
-  на PICA200; амплитуда зависит от глубины.
-- При движении направление скорости меняет фазу и наклон волны, а скорость —
-  амплитуду (до `0.21`). При приземлении вместо направленной волны на `0.82 с`
-  возникает радиальный импульс с фиксированным центром.
-- CPU-функция `Water_GetHeight()` использует ту же волну для персонажа и
-  частиц, поэтому они следуют общей модели поверхности.
-- Аппаратная LUT Френеля по N·V задаёт долю отражения от 9,5% до 83%
-  через альфу вторичного освещения. Цвет и прозрачность учитывают высоту
-  волны над дном. Проекция отражения соответствует камере предыдущего кадра.
-  ZL возвращает прежнюю проекцию, статическую глубину и долю отражения 1/3.
-- Планарное отражение использует истинную зеркальную view-матрицу,
-  `GPU_TEX_PROJECTION` и RTT предыдущей итерации. Целевой буфер отражения —
-  **128×256 RGBA8** с буфером глубины. Для прохода отражения включена
-  пользовательская плоскость отсечения. В RTT попадают пропсы и персонаж; небо
-  и рельеф намеренно не рендерятся.
-- Блик от солнца реализован через fragment lighting: LUT Phong с показателем
-  `220`. Движущаяся карта нормалей 128×128 с mip-уровнями дробит блик;
-  её альфа-канал добавляет мелкие вариации яркости через TEV.
-
-### `WaterFX`: пена и брызги
-
-- Ограниченные пулы: **128 капель**, **120 пенных пятен**, **3 кольца**.
-- Кольца расходятся от места приземления и затухают независимо друг от друга.
-- Капли — обращённые к камере веера из треугольников с баллистикой, гравитацией,
-  растяжением по скорости и исчезновением при ударе о воду. Часть ударов
-  оставляет пену.
-- Пена следа расходится в стороны, дрейфует и затухает. Прибой — непрерывная
-  полоса вдоль нулевой изолинии рельефа. Её ширина и положение меняются с
-  волнами. Оба эффекта используют ячеистую маску прозрачности 128×128.
-- Все частицы рисуются **одним динамическим VBO и одним вызовом отрисовки**.
-  После записи VBO выполняется точечный `GSPGPU_FlushDataCache`; используется
-  альфа-смешивание, запись глубины отключена.
-- FX рендерятся только в главном проходе, не в проходе отражения. Это сделано
-  намеренно, чтобы не перезаписывать один динамический VBO между GPU-проходами.
-
-### Что пока не включено
-
-Экспериментальные режимы с несколькими GPU-волнами, непрерывным следом,
-подповерхностным рассеянием и GPU-пеной гребней из варианта на 478 инструкций
-**не входят в текущую сборку**. Они давали сильные визуальные артефакты и могут
-возвращаться только после отдельной проверки на стабильной базе. Реалистичность
-пены и брызг ещё требует настройки по скриншотам.
-
-## Архитектура
-
-```text
-source/
-  main.c        — цикл, главный проход и проход отражения
-  daycycle.c    — игровые часы, небесные светила, палитра и сила теней
-  clouds.c      — облачное поле, PICA200 Gas и проекция облачных теней
-  rain.c        — погода, дымка, капли, попадания и стереозвук дождя
-  storm.c       — порывы, молнии, вспышки, ветер и гром
-  camera.c      — follow camera, C-stick, zoom и зеркальная view-матрица
-  scene.c       — небо, рельеф, пропсы и анимированные чайки
-  sand.c        — нормали, удержание влаги, маска и смешивание в TEV
-  sand.v.pica   — потемнение и угловая зависимость блика мокрого песка
-  character.c   — скелет, анимация, CPU-skinning и скорость персонажа
-  water.c       — сетка, волны, рябь, uniforms, TEV и CPU sampling высоты
-  water.v.pica  — основной вершинный шейдер воды (315 инструкций)
-  shadow.c      — солнечная проекция, карта теней, MAESTRO и тени на волнах
-  shadow.v.pica — отрисовка геометрии в карту теней
-  waterfx.c     — ограниченная CPU-симуляция и генерация частиц
-  footprints.c  — рельеф стопы, освещение, отрисовка и смывание следов
-  fx.v.pica     — RGBA и UV частиц и прибоя (13 инструкций)
-  sky.v.pica    — преобразование координат и цвет вершины
-include/
-  camera.h, character.h, scene.h, water.h, waterfx.h
-```
-
-## Render pipeline
-
-```text
-Одна итерация (pipeline рассчитан на один VBlank):
-
-КАРТА ТЕНЕЙ — пропсы, чайки и персонаж со стороны солнца
-  Shadow_Render() → C3D_FrameSplit(GX_CMDLIST_FLUSH)
-  Clouds_Accumulate() → только для аппаратного Gas
-
-ГЛАВНЫЙ ПРОХОД — использует отражение предыдущей итерации
-  очистка главного целевого буфера
-  Scene_Render()       → небо → облака → молния → рельеф → отражения в лужах → пропсы → чайки
-  Footprints_Render()  → все следы одним вызовом отрисовки
-  Character_Render()
-  Water_Render()       → Gerstner + рябь + отражение + блик → тени на волнах
-  WaterFX_Render()     → пена + брызги, один вызов отрисовки
-  Rain_Render()        → капли и всплески во время дождя
-
-ПРОХОД ОТРАЖЕНИЯ — готовит RTT для следующей итерации
-  C3D_FrameSplit(GX_CMDLIST_FLUSH)
-  очистка целевого буфера отражения
-  зеркальная камера + плоскость отсечения
-  Storm_DrawBolt() → Scene_RenderReflection() → пропсы
-  Character_Render()
-
-C3D_FrameEnd(GX_CMDLIST_FLUSH)
-```
-
-Фактический FPS этого pipeline ещё не измерен; наличие одного VBlank в коде не
-доказывает стабильные 60 FPS.
-
-## Технические особенности PICA200 / citro3d
-
-- `C3D_Mtx` — **row-major**.
-- `shaderProgramSetVsh(&p, &dvlb->DVLE[0])` — передаётся DVLE, не DVLB.
-- `C3D_GetAttrInfo()`, `C3D_GetBufInfo()` и `C3D_GetTexEnv()` возвращают
-  глобальное состояние: каждая функция отрисовки заново настраивает его.
-- Используется `C3D_DepthTest(enable, func, writemask)`, а не несуществующий
-  `C3D_DepthMap`.
-- В Azahar текущий RTT-путь использует обычный `C3D_RenderTargetCreate` и
-  ручную обёртку color buffer как `C3D_Tex`; `C3D_RenderTargetCreateFromTex` и
-  `C3D_TexInitVRAM` здесь ненадёжны.
-- Для выборки отражения используются raw homogeneous UV, `texcoord0w` и
-  `GPU_TEX_PROJECTION`; включены линейная фильтрация и clamp-to-edge.
-- Ассемблер PICA200 не предоставляет привычные `sin`, `cos`, `sub`, `crs`;
-  есть ограничения на операнды uniform/const. Вершинный шейдер ограничен 512
-  инструкциями.
-- После `memcpy` в динамический linear VBO обязателен `GSPGPU_FlushDataCache`.
-- Текущий `C3D_FrameEnd(GX_CMDLIST_FLUSH)` не делает полный flush линейной
-  кучи; владельцы динамических буферов явно вызывают flush. Ускорение ещё нужно
-  подтвердить замером FPS.
-
-## Ориентировочный бюджет памяти
-
-Это оценка по текущим размерам буферов, а не полный аудит аллокатора citro3d.
-
-| Ресурс | Тип памяти | Оценка |
-|--------|-----------|--------|
-| Карта теней 512×512 RGBA8 | VRAM | 1024 KiB |
-| Облака: VBO, атлас масок и карта пропускания | linear | ~181 KiB |
-| Буфер плотности Gas (после SELECT) | VRAM | 128 KiB |
-| Дождь: VBO и текстура + два буфера NDSP | linear | 139 + ~196 KiB |
-| Шторм: VBO молнии + ветер и гром NDSP | linear | ~49 + 156 KiB |
-| Песок: нормали с удержанием влаги + маска с mip-уровнями | linear | ~66 + 85 KiB |
-| Атлас следов 128×128 с одним mip-уровнем + VBO | linear | 80 + 27 KiB |
-| Water VBO + indices | linear | ~255 KiB |
-| WaterFX dynamic VBO (7896 вершин × 36 байт) | linear | ~278 KiB |
-| Маска пены RGBA8 с mip-уровнями | linear | ~85 KiB |
-| Карта нормалей RGBA8 с mip-уровнями | linear | ~85 KiB |
-| Reflection color + depth (128×256) | VRAM | ~256 KiB |
-| Main color + depth (240×400) | VRAM | ~750 KiB |
-| Scene, character и прочие буферы | linear/VRAM | требуют отдельного аудита |
-
-## Проверено и известные ограничения
-
-- Чистая пересборка завершается без ошибок; последний проверенный артефакт —
-  `WaterDemo.3dsx`, **175 264 байта**.
-- `build/sand.shbin`: **47 инструкций**, 20 дескрипторов операндов.
-- `build/water.shbin`: **315 инструкций**, 61 дескриптор операндов.
-- `build/shadow.shbin`: **8 инструкций**, `build/sky.shbin`: **18 инструкций**.
-- `build/fx.shbin`: **13 инструкций**, выходы position, RGBA color и texcoord0.
-- Текущий кандидат ещё **не прошёл визуальную приёмку**: нужны скриншот и FPS
-  после входа персонажа в воду.
-- Предыдущий вариант на 478 инструкций давал гигантские треугольники и
-  искажение сцены в Azahar; он сохранён только как экспериментальная копия вне
-  текущего билда.
-- Пока используется одна GPU-рябь; перекрывающийся след в основном создаётся
-  FX-слоем.
-- Частицы не отражаются в планарном отражении.
-- Параболическая аппроксимация `sin` и RTT низкого разрешения остаются
-  источниками визуальных упрощений; отражение может отставать на одну итерацию.
-- Исправление прежней блокировки на 30 FPS пока не подтверждено измерением.
-
-## Профилирование и следующая проверка
-
-В текущем `main.c` нет штатного экрана со счётчиком FPS. Для приёмки использовать
-FPS Azahar или внешний замер и скриншот; при необходимости можно добавить вывод
-`C3D_GetDrawingTime()` и `C3D_GetProcessingTime()` отдельным диагностическим
-патчем.
-
-Для сравнения переключать Y в одном ракурсе на пляже и в воде. Проверить
-контакт тени с ногами, направление тени пальм, прыжок на A, дрожание при
-движении камеры, отражения и разницу FPS.
+[Archived technical notes in Russian](README.ru.md)

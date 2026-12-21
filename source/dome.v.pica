@@ -1,0 +1,14 @@
+; The sky dome only needs clip position and vertex color.
+.fvec skyMvp[4]
+.out pos position
+.out color color
+
+.proc main
+    ; Float3 attributes are extended to (x,y,z,1).
+    dp4 pos.x, skyMvp[0], v0
+    dp4 pos.y, skyMvp[1], v0
+    dp4 pos.z, skyMvp[2], v0
+    dp4 pos.w, skyMvp[3], v0
+    mov color, v1
+    end
+.end
